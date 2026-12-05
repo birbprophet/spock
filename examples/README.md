@@ -23,6 +23,7 @@ spock check examples/museum_capacity.spock --model open_door
 | [Stock ledger](stock_ledger.spock) | Does reserving or cancelling conserve stock? Strengthen a safety claim with a nonnegativity invariant for induction. | `conserved` | `lost_unit` forgets to return one unit on cancellation. |
 | [Snapshot order](snapshot_order.spock) | Can the same write leave a held reader on either revision? Swap capture and publish; compare a held reader with a fresh read. | `two_views`, `both_orders_reachable` | `seek_capture_first` and `seek_publish_first` deliberately fail search invariants to select inputs, not to report bugs. |
 | [Reset cause](reset_cause.spock) | Two operations close a subscription. Which one should start the last-unsubscribe notifier? | `one_reader`, `same_open_reader` | `seek_completion` and `seek_withdrawal` select the inputs; the real RxJS discrepancy is in trace replay. |
+| [Write options](write_options.spock) | Does an unchanged value keep its old weight? Does muting an overwrite mute a different key’s eviction? | `two_keys` | Four `seek_*` models pin the failing write and nearest passing write for each question. |
 | [Sensor trace](sensor_trace.spock) | Can a partial log of publications omit internal buffer fills? Match a trace containing only the visible actions. | `hidden_samples` | `stale_at_start` starts with an unexpectedly full buffer. |
 
 ## A bug-hunting pattern: swap the order, read both views
@@ -90,6 +91,27 @@ node observe.mjs source_end.json > observed.jsonl &&
 The trace exits **14 on line 3**: `leave_calls` is 1 instead of 0, and `gate_observed` is true instead of false. The test passes only if it reproduces that discrepancy **and** the neighboring cases still match. It also checks the callback directly with RxJS’s built-in `EMPTY` source, without Spock or the trace adapter. Both observations are made before cleanup; neither asserts a permanent leak.
 
 To transfer the pattern, choose two ways to close the same handle. Watch the side effect that belongs to just one of them. Here, testing only `subscription.closed` or the reader’s completion callback would miss the bug.
+
+## A bug-hunting pattern: vary one write argument
+
+A successful `set` and a correct `get` can mask a wrong write. Two examples from **lru-cache 11.2.2** use a cache with room for two keys and three units of weight. Each pair starts with the same resident (value 1, weight 2), then changes just one argument.
+
+| Pair | What stays the same? | What distinguishes the histories? |
+| --- | --- | --- |
+| [Equal value](write-options/equal.json) / [changed value](write-options/changed.json) | Explicitly reduce the resident’s weight from 2 to 1, then insert a peer of weight 2. | With the same value, `info(key).size` and `calculatedSize` remain 2, not 1; the peer evicts the resident. With a different value, both keys fit. |
+| [Quiet insertion](write-options/quiet.json) / [normal insertion](write-options/normal.json) | Insert the peer **without** reducing the resident’s weight. It must evict the resident either way. | Turning on `noDisposeOnSet` leaves the same entries and the same `dispose(value, key, "evict")` call. Only the normal insertion also delivers the corresponding `disposeAfter` before return. |
+
+These are two upstream discrepancies, not deliberate mistakes. [`set` documents the explicit size override](https://github.com/isaacs/node-lru-cache/blob/375406d360c9fb87e101c505b8fe26a1336e3f48/src/index.ts#L2067-L2094); an explicit write with the same value is not an in-place mutation outside the cache. [`noDisposeOnSet`](https://github.com/isaacs/node-lru-cache/blob/375406d360c9fb87e101c505b8fe26a1336e3f48/src/index.ts#L847-L865) suppresses disposal for an **overwrite**, not for eviction of a different key. The late callback is not necessarily lost: the [direct API test](write-options/write-options.test.mjs) observes it still missing on the next event-loop turn and then delivered during a later ordinary `set`.
+
+In [the model](write_options.spock), a step property selects the weight cases by comparing the resident *before* admission with the pair *after* it. For the eviction cases, the correct final state is identical, so the two search models vary the **input option** instead of inventing a different expected state. Replay all four saved cases against the same `two_keys` model.
+
+```sh
+cd examples/write-options
+npm ci --ignore-scripts --no-audit --no-fund
+npm test
+```
+
+Both failing traces first differ on line 3, immediately after the second write. The test also reads the resident after the third write in the weight pair, so the consequence is visible without trusting a size counter. To transfer the pattern, hold the payload constant while changing its metadata; or hold the effect on a bystander constant while changing a flag meant only for the target.
 
 ## Try an inductive proof
 
