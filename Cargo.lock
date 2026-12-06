@@ -1151,12 +1151,14 @@ dependencies = [
 name = "spock_report"
 version = "0.13.0"
 dependencies = [
+ "anstyle",
  "serde",
  "serde_json",
  "spock_engine",
  "spock_ir",
  "spock_smt",
  "spock_syntax",
+ "spock_types",
 ]
 
 [[package]]

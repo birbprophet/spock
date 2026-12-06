@@ -127,7 +127,8 @@ impl Run<'_> {
 
     /// `two: ok, a behavior matches all 3 states of run.jsonl (..) 🖖`.
     fn summary(&self, report: &Report) -> String {
-        let model = &self.program().model.name;
+        let palette = crate::style::Palette(self.sources.color);
+        let model = palette.paint(crate::style::HEADING, &self.program().model.name);
         let path = self.file.path;
         let total = self.file.trace.events.len();
         let states = |n: usize| if n == 1 { "1 state".to_owned() } else { format!("{n} states") };
@@ -165,11 +166,15 @@ impl Run<'_> {
             1 => "1 candidate state".to_owned(),
             n => format!("{} candidate states", show::count(n as u64)),
         };
-        format!(
-            "{model}: {headline} (at most {most}, {} generated in {}){salute}\n",
-            show::count(report.generated),
-            show::seconds(report.elapsed)
-        )
+        let statistics = palette.paint(
+            crate::style::MUTED,
+            format!(
+                "(at most {most}, {} generated in {})",
+                show::count(report.generated),
+                show::seconds(report.elapsed)
+            ),
+        );
+        format!("{model}: {headline} {statistics}{salute}\n")
     }
 
     /// The behavior ending in a state or step that violated an invariant or step property.
@@ -189,7 +194,7 @@ impl Run<'_> {
         };
         format!(
             "a behavior to the violating state, {states}:\n{}",
-            show::noted(self.program(), &trace, note)
+            show::noted_in_color(self.program(), &trace, note, self.sources.color)
         )
     }
 
@@ -218,7 +223,7 @@ impl Run<'_> {
         };
         format!(
             "a behavior that matches {lines}, {states}:\n{}",
-            show::noted(self.program(), &trace, note)
+            show::noted_in_color(self.program(), &trace, note, self.sources.color)
         )
     }
 
