@@ -1062,6 +1062,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "spock_cache",
  "spock_check",
  "spock_engine",
  "spock_gpu",

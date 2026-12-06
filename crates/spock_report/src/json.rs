@@ -623,6 +623,11 @@ impl Serialize for Fields<'_> {
 /// a sequence an array, a map an array of `[key, value]`, an atom or a constructor without
 /// fields its name, and a constructor with fields `{ "Name": payload }`. Fixed-width
 /// integers use their tagged decimal-string wire format, not a JSON number.
+/// Encode a concrete value with the existing trace wire format, including typed words.
+pub fn value_json(program: &Program, value: &Value) -> serde_json::Value {
+    serde_json::to_value(JsonValue { program, value }).expect("a value is JSON")
+}
+
 struct JsonValue<'a> {
     program: &'a Program,
     value: &'a Value,

@@ -23,6 +23,7 @@
 //! so. `--no-cache` checks without it, and `--cache-dir DIR` (or `SPOCK_CACHE_DIR`) moves
 //! it from the user's cache directory.
 
+mod generate;
 mod prove;
 mod test_cmd;
 mod trace;
@@ -86,6 +87,8 @@ enum Command {
     Trace(trace::TraceArgs),
     /// Emit TypeScript types for the JSON trace of a model of a `.spock` file.
     Types(types_cmd::TypesArgs),
+    /// Discover model-derived test opportunities; search explicitly or select one ID.
+    Generate(generate::Args),
     /// Check every model in `.spock` files and directories against its `expect` setting.
     ///
     /// Models run in parallel, with the cache. Without `expect = ..;`, a model expects `ok`;
@@ -152,6 +155,7 @@ fn main() -> ExitCode {
         Some(Command::Prove(args)) => prove::run(args),
         Some(Command::Trace(args)) => trace::run(args),
         Some(Command::Types(args)) => types_cmd::run(args),
+        Some(Command::Generate(args)) => generate::run(args),
         Some(Command::Test(args)) => test_cmd::run(args),
         Some(Command::Skill) => {
             print!("{SKILL}");
