@@ -3,8 +3,11 @@
 **A modern, statically typed, natively compiled model checking and proof language.**
 
 Find the bugs in a design before they are in the code. spock tries every way your system
-can run, proves invariants for all sizes, and checks real runs against the spec. You write
-the spec in a language that reads like a little Rust. Live long and prosper.
+can run, proves invariants for all sizes, and checks real runs against the spec. Beyond
+"nothing bad ever happens", it answers the questions outages are made of: can this still
+recover, must it, how many steps until it does, did the review really happen first, and
+will random retries get through? You write the spec in a language that reads like a little
+Rust. Live long and prosper.
 
 - **Specs read like Rust.** The state is a struct, an action is a function that returns the
   next state, and a property is a function that returns `Bool`.
@@ -14,6 +17,12 @@ the spec in a language that reads like a little Rust. Live long and prosper.
   under weak and strong fairness, refinement between specs, and symmetry. On 180 models from
   the TLA+ examples, spock gives the same answers as TLC, or as the TLC-compatible
   [everystate](https://github.com/mattzcarey/everystate) where TLC takes hours.
+- **Asks about time the way you think about it.** Whether recovery is *possible* from every
+  state or *inevitable* on every path, deadlines counted in steps, whether something
+  happened earlier on the *same* run, and whether random retries succeed with probability
+  one. See [Ask questions about time](#ask-questions-about-time).
+- **Numbers that behave like the code's.** `u8` to `u64` and `i8` to `i64`, with wrapping,
+  saturating and checked arithmetic, so a sequence number wraps where the real one does.
 - **Fast — on CPU and GPU.** Specs compile to machine code via Cranelift and use every core.
   In [our benchmarks](docs/rfds/RFD0004-compiled-engine.md), spock is about 10 times faster
   than TLC on the same cores, checking 59 million states in 36 seconds on a 12-core laptop.
@@ -153,56 +162,128 @@ two_procs: 12 distinct states, depth 5 (13 generated in 0.00 s)
 
 Both processes read 0 before either writes, so one update is lost and the counter ends at 1.
 
-## Check that something eventually happens
+## Ask questions about time
 
-Invariants say nothing bad happens. Temporal properties say something good eventually does.
-Add this to `impl State`:
+An invariant says no single state is bad. Many real failures only show up across states: a
+request that is never answered, a recovery that could happen but never has to, a deadline
+missed by one step, a release that shipped without a review, retries that keep losing.
+Each of these is one property in spock, a `fn` that returns `Temporal`, listed in a model's
+`properties`. spock checks it against every state the model can reach, and when the answer
+is no, it shows you the run that proves it.
+
+| You want to know | Write | Try |
+|---|---|---|
+| Does it always finish, if steps keep happening? | `eventually(P)`, with `fairness` | [Tide ferry](examples/tide_ferry.spock) |
+| From every state we can reach, is there still a way back? | `always(possibly(P))` | [Recovery routes](examples/recovery_routes.spock) |
+| Does every path get back? | `inevitably(P)` | [Recovery routes](examples/recovery_routes.spock) |
+| Can some path stay in P forever? | `potentially_always(P)` | [Recovery routes](examples/recovery_routes.spock) |
+| Is every request answered within two steps? | `within(2) { leads_to(A, B) }` | [Lease deadline](examples/lease_deadline.spock) |
+| Was this release reviewed before it shipped? | `always(B ==> once(A))` | [Signed release](examples/signed_release.spock) |
+| Do random retries get through with probability one? | `almost_surely(eventually(P))` | [Retry delivery](examples/retry_delivery.spock) |
+
+Each example also has a model that is supposed to fail, so you can see the answer change.
+`spock test examples/` runs them all.
+
+### Something eventually happens
+
+`eventually(P)` asks about every run. By default nothing forces a system to take another
+step, so for the counter above spock shows a run that never starts. Say which steps must
+keep happening:
 
 ```rust
-    fn finishes() -> Temporal {
-        eventually(|s: State| all p: Proc { s.pc[p] == Done })
-    }
+fn finishes() -> Temporal { eventually(|s: State| all p: Proc { s.pc[p] == Done }) }
+
+// in the model
+fairness = [weakly_fair(State::next)];
 ```
 
-and a model that checks it:
+`weakly_fair(a)` means an action that stays enabled eventually runs, and `strongly_fair(a)`
+means one that is enabled again and again eventually runs. In the
+[tide ferry](examples/tide_ferry.spock) the tide keeps closing the channel: under weak
+fairness the ferry can wait forever, and under strong fairness it sails.
+`leads_to(A, B)` says every `A` is followed by a `B`.
+
+### Possible versus inevitable
+
+"After an outage, can we still get back to serving?" and "will we?" are different
+questions. Confusing them is how a runbook gets written for a recovery that never has to
+happen. spock answers both, on the full graph of reachable states:
 
 ```rust
-model finishes {
-    type Proc = {a, b};
-    init = State::init;
-    next = State::next;
-    properties = [State::finishes];
-    deadlock = false;
+// From every reachable state, some path gets back to serving.
+fn routes_exist() -> Temporal { always(possibly(State::serving)) }
+// Every path gets back.
+fn must_recover() -> Temporal { inevitably(State::serving) }
+// Some path never does.
+fn can_wait() -> Temporal { potentially_always(State::offline) }
+```
+
+In [Recovery routes](examples/recovery_routes.spock) the operators can switch between two
+recovery plans forever. A way back always exists, so the first property holds. Recovery is
+not inevitable, and spock prints the loop that avoids it. `possibly_next(P)` asks whether a
+single step that changes the state reaches `P`. The paths these questions follow keep
+making progress: they may pause, but they don't stop while a step that changes the state
+is available. A deadlock outside `P` still counts against `inevitably(P)`.
+
+### Deadlines in steps, not seconds
+
+```rust
+fn respond_in_time() -> Temporal {
+    within(2) { leads_to(State::requested, State::released) }
 }
 ```
 
-```console
-$ spock check counter.spock --model finishes
-error: temporal property State::finishes is violated
-  --> counter.spock:57:19
-   |
-57 |     properties = [State::finishes];
-   |                   ^^^^^^^^^^^^^^^
-a behavior that violates it, 1 state, then stutters forever:
-  1  State::init
-       x = 0
-       pc = {a -> Read, b -> Read}
-       reg = {a -> 0, b -> 0}
-finishes: 13 distinct states, depth 5 (15 generated in 0.00 s)
-🖖 "Live long and prosper — though this behavior does neither." — Spock
-```
+Every request to release the lease completes within two changes of state. spock counts
+changes, not wall-clock time and not repeats of the same state, so waiting in place doesn't
+spend the budget and the answer doesn't depend on how fast a machine is. In
+[Lease deadline](examples/lease_deadline.spock) draining takes one change and releasing
+another: two is enough, one is not, and spock shows the path to the request that can miss
+it. `within(k)` also bounds `possibly`, `inevitably` and `always` inside it, and `k` is a
+literal.
 
-Nothing forces a process to take a step, so the system may just stop. Say that `next` keeps
-running whenever it can, and the property holds:
+### What happened before
 
 ```rust
-    fairness = [weakly_fair(State::next)];
+fn review_precedes_release() -> Temporal {
+    always(State::published ==> once(State::reviewed))
+}
 ```
 
-```console
-$ spock check counter.spock --model finishes
-finishes: ok, 13 distinct states, depth 5 (15 generated in 0.01 s) 🖖
+A flag in the state can only tell you that a review happened somewhere. `once` asks whether
+it happened on *this* release's own history. In [Signed release](examples/signed_release.spock)
+a fast track reaches the same queued state without a review, and spock prints the shortest
+history that published unreviewed. You can also ask whether `P` held at every point so far,
+`historically(P)`; ever since `Q`, `since(P, Q)`; one step ago, `previously(P)`; or in the
+last different state, `prev_distinct(P)`.
+
+### When outcomes are random
+
+```rust
+// in `next`: either outcome can happen
+random ack in {false, true} { State { delivered: ack } }
+
+fn delivery_guaranteed() -> Temporal { almost_surely(eventually(State::arrived)) }
 ```
+
+Some choices belong to the world, such as whether a packet is lost, and some to whoever
+runs the system, such as whether to retry. `random` marks the first kind; `any` still means
+the second. `almost_surely(eventually(P))` asks whether every way of making the second kind
+of choice reaches `P` with probability one. You don't give weights: any positive chance
+gets through if you keep trying, and spock decides it exactly, without sampling. In
+[Retry delivery](examples/retry_delivery.spock) a sender that always retries delivers
+almost surely. Once it may refuse to retry, it can refuse forever, and the property fails.
+`positively_all(eventually(P))` and `positively_exists(eventually(P))` ask for a positive
+chance under every way of choosing, or under some.
+
+### What these checks don't do yet
+
+- Questions about what is possible or inevitable, deadlines, history and probability run on
+  the CPU over the complete graph. They can't yet be combined with `symmetry`, views,
+  constraints or a model's `fairness`. `--gpu` falls back to the CPU, and `spock prove` and
+  `--symbolic` don't check them.
+- A `possibly` that holds reports the answer, not a path to the goal. A failed probability
+  check names an initial state that can't be guaranteed, not one unlucky run.
+- `spock trace` refuses models with `random`.
 
 ## Check a run of your code
 
@@ -263,6 +344,7 @@ events, checking them in-process or writing `<test>.jsonl` files via `SPOCK_TRAC
 | an enabling condition | `require cond;` |
 | `x' = x + 1 /\ pc' = [pc EXCEPT ![p] = "done"] /\ UNCHANGED y` | `Self { ..self, x: self.x + 1, pc: self.pc.update(p, Done) }` |
 | `[]P`, `<>P`, `P ~> Q` | `always(..)`, `eventually(..)`, `leads_to(..)` |
+| no TLA+ equivalent | `possibly(..)`, `inevitably(..)`, `within(k) { .. }`, `once(..)`, `since(..)`, `almost_surely(..)` |
 | `WF_vars(Next)`, `SF_vars(A)` | `weakly_fair(State::next)`, `strongly_fair(State::a)` |
 | `INVARIANT`, `PROPERTY`, `SYMMETRY` in the `.cfg` | `invariants = [..]`, `properties = [..]`, `symmetry = [..]` in a model |
 
@@ -281,6 +363,10 @@ events, checking them in-process or writing `<test>.jsonl` files via `SPOCK_TRAC
   error in the spec. `spock trace` exits 0 when a behavior matches, 12 or 13 when it
   violates an invariant or step property, 14 when none matches, and 16 when a coverage gate
   fails. `spock test` exits 0 when every model matches its `expect`, and 1 otherwise.
+- [Branching paths and bounds](docs/rfds/RFD0012-branching-and-bounded-properties.md)
+  defines possible and inevitable, deadlines, history and probability questions precisely,
+  and [`formal/TypedTLA/`](formal/TypedTLA/) gives their meaning in Lean 4.
+  [Liveness](docs/rfds/RFD0006-liveness.md) covers `eventually`, `leads_to` and fairness.
 - [Trace validation](docs/rfds/RFD0008-trace-validation.md) says how `spock trace` matches
   a run against the spec, [proofs & symbolic checking](docs/rfds/RFD0009-contracts-and-proofs.md)
   covers `spock prove` and `spock check --symbolic`,
