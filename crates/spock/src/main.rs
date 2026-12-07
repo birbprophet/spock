@@ -25,6 +25,7 @@
 
 mod generate;
 mod prove;
+mod source;
 mod test_cmd;
 mod trace;
 mod types_cmd;

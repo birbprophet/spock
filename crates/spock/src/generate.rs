@@ -95,8 +95,47 @@ enum Search {
     },
 }
 
+impl Search {
+    /// The `status` its JSON carries.
+    fn status(&self) -> &'static str {
+        match self {
+            Search::NotSearched => "not_searched",
+            Search::Reached { .. } => "reached",
+            Search::Unreachable => "unreachable",
+            Search::UnreachableWithinConstraints => "unreachable_within_constraints",
+            Search::BudgetExhausted { .. } => "budget_exhausted",
+            Search::Undefined => "undefined",
+            Search::NoDefinedWitness { .. } => "no_defined_witness",
+            Search::Failed => "search_failed",
+            Search::Unsupported { .. } => "unsupported",
+        }
+    }
+}
+
+/// What `spock generate` reports: the JSON, the same for people, and whether a search failed.
+struct Generated {
+    json: Value,
+    text: String,
+    failed: bool,
+}
+
+/// The listing for a terminal: one row per opportunity, then the truncated candidates.
+fn text(model: &str, inventory: &[Candidate], truncated: &[Value]) -> String {
+    let mut out = crate::source::Source::default();
+    writeln!(out, "{model} — model-derived test opportunities");
+    for c in inventory {
+        writeln!(out, "{:<38} {:<16} {}:{}", c.id, c.search.status(), c.source.file, c.source.line);
+    }
+    writeln!(out, "criteria: actions, selected guards/writes; conditions and values unsupported");
+    for t in truncated {
+        writeln!(out, "truncated: {} omitted {} write candidates", t["action"], t["omitted"]);
+    }
+    writeln!(out, "select: spock generate FILE --model MODEL --test ID --json");
+    out.into_string()
+}
+
 #[derive(Serialize)]
-struct Source {
+struct SourceSlice {
     file: String,
     start_byte: u32,
     end_byte: u32,
@@ -110,7 +149,7 @@ struct Candidate {
     id: String,
     kind: Kind,
     action: String,
-    source: Source,
+    source: SourceSlice,
     facts: Value,
     #[serde(flatten)]
     search: Search,
@@ -123,11 +162,11 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
-    fn source(&self, span: Span) -> Source {
+    fn source(&self, span: Span) -> SourceSlice {
         let file = &self.program.files[span.file as usize];
         let text = &self.sources[file];
         let (line, column) = spock_syntax::line_col(text, span.lo);
-        Source {
+        SourceSlice {
             file: file.clone(),
             start_byte: span.lo,
             end_byte: span.hi,
@@ -352,7 +391,7 @@ fn search_inventory(
     Ok(Searched { model_check, failures, failed })
 }
 
-fn generate(args: &Args) -> Result<(Value, bool), String> {
+fn generate(args: &Args) -> Result<Generated, String> {
     let (program, sources) = load_snapshot(&args.spec, args.model.as_deref())?;
     if program.probability_model()? {
         return Err("generate does not support random models; trace cannot replay them".into());
@@ -437,74 +476,60 @@ fn generate(args: &Args) -> Result<(Value, bool), String> {
     if let Some(id) = &args.test {
         inventory.retain(|c| c.id == *id);
     }
-    Ok((
-        json!({
-            "schema_version": 1, "scope": scope,
-            "spec": args.spec, "model": program.model.name, "sources": files,
-            "criteria": families.iter().map(|f| format!("{f:?}").to_lowercase()).collect::<Vec<_>>(),
-            "unsupported_criteria": ["conditions", "values"],
-            "limits": {"write_candidates_per_action": spock_engine::writes::MAX_PER_ACTION},
-            "truncated": plan.truncated.iter().map(|t| json!({
-                "action": program.actions[t.action.index()].name, "criterion": "writes",
-                "omitted": t.omitted})).collect::<Vec<_>>(),
-            "search": {"performed": args.search || args.test.is_some(), "workers": 1,
-                "max_distinct_per_search": args.max_distinct, "scope": "selected_criteria",
-                "model_check": model_check, "failures": failures},
-            "replay_semantics": "existential_model_witness",
-            "probe_scope": "self_method_bindings_in_next",
-            "unsupported_probe_actions": plan.unsupported_actions.iter()
-                .map(|id| &program.actions[id.index()].name).collect::<Vec<_>>(),
-            "hidden_actions": program.model.hidden.iter().map(|a| &program.actions[a.index()].name).collect::<Vec<_>>(),
-            "strict_refusal": if program.model.hidden.is_empty() {"requires_complete_observations_and_unique_model_state"}
-                else {"unsupported_hidden_actions"},
-            "actions": actions, "observation_fields": observations,
-            "constants": program.consts.iter().map(|c| json!({"name": c.name,
-                "type": program.show(c.ty), "definition": c.value})).collect::<Vec<_>>(),
-            "type_definitions": program.types.iter().map(|t| json!({"name": t.name,
-                "definition": t.kind})).collect::<Vec<_>>(),
-            "type_table": program.tys,
-            "opportunities": inventory,
-            "instructions": if args.test.is_some() { vec![
-                "Use model constants and types to configure a fresh implementation, not predicted state.",
-                "Map actions and arguments to the real API. Execute prefix inputs in order, then the trigger.",
-                "Observe real replies and every state field immediately, including unchanged peers.",
-                "Refusal must not change state. Assert allowed/refused responses only with a unique observed model state and exact enabledness; nondeterministic prefixes may reach another state.",
-                "Check the observed run with spock trace. Do not copy model predictions into observations.",
-                "These facts are model coverage, not proof of all implementation behaviors.",
-            ] } else { vec![] },
-        }),
-        failed,
-    ))
+    let truncated: Vec<Value> = plan
+        .truncated
+        .iter()
+        .map(|t| {
+            json!({"action": program.actions[t.action.index()].name, "criterion": "writes",
+                "omitted": t.omitted})
+        })
+        .collect();
+    let text = text(&program.model.name, &inventory, &truncated);
+    let json = json!({
+        "schema_version": 1, "scope": scope,
+        "spec": args.spec, "model": program.model.name, "sources": files,
+        "criteria": families.iter().map(|f| format!("{f:?}").to_lowercase()).collect::<Vec<_>>(),
+        "unsupported_criteria": ["conditions", "values"],
+        "limits": {"write_candidates_per_action": spock_engine::writes::MAX_PER_ACTION},
+        "truncated": truncated,
+        "search": {"performed": args.search || args.test.is_some(), "workers": 1,
+            "max_distinct_per_search": args.max_distinct, "scope": "selected_criteria",
+            "model_check": model_check, "failures": failures},
+        "replay_semantics": "existential_model_witness",
+        "probe_scope": "self_method_bindings_in_next",
+        "unsupported_probe_actions": plan.unsupported_actions.iter()
+            .map(|id| &program.actions[id.index()].name).collect::<Vec<_>>(),
+        "hidden_actions": program.model.hidden.iter().map(|a| &program.actions[a.index()].name).collect::<Vec<_>>(),
+        "strict_refusal": if program.model.hidden.is_empty() {"requires_complete_observations_and_unique_model_state"}
+            else {"unsupported_hidden_actions"},
+        "actions": actions, "observation_fields": observations,
+        "constants": program.consts.iter().map(|c| json!({"name": c.name,
+            "type": program.show(c.ty), "definition": c.value})).collect::<Vec<_>>(),
+        "type_definitions": program.types.iter().map(|t| json!({"name": t.name,
+            "definition": t.kind})).collect::<Vec<_>>(),
+        "type_table": program.tys,
+        "opportunities": inventory,
+        "instructions": if args.test.is_some() { vec![
+            "Use model constants and types to configure a fresh implementation, not predicted state.",
+            "Map actions and arguments to the real API. Execute prefix inputs in order, then the trigger.",
+            "Observe real replies and every state field immediately, including unchanged peers.",
+            "Refusal must not change state. Assert allowed/refused responses only with a unique observed model state and exact enabledness; nondeterministic prefixes may reach another state.",
+            "Check the observed run with spock trace. Do not copy model predictions into observations.",
+            "These facts are model coverage, not proof of all implementation behaviors.",
+        ] } else { vec![] },
+    });
+    Ok(Generated { json, text, failed })
 }
 
 pub fn run(args: Args) -> ExitCode {
     match generate(&args) {
-        Ok((value, failed)) => {
+        Ok(generated) => {
             if args.json || args.test.is_some() {
-                println!("{}", serde_json::to_string(&value).expect("inventory is JSON"));
+                println!("{}", generated.json);
             } else {
-                println!("{} — model-derived test opportunities", value["model"].as_str().unwrap());
-                for c in value["opportunities"].as_array().unwrap() {
-                    println!(
-                        "{:<38} {:<16} {}:{}",
-                        c["id"].as_str().unwrap(),
-                        c["status"].as_str().unwrap(),
-                        c["source"]["file"].as_str().unwrap(),
-                        c["source"]["line"]
-                    );
-                }
-                println!(
-                    "criteria: actions, selected guards/writes; conditions and values unsupported"
-                );
-                for truncation in value["truncated"].as_array().unwrap() {
-                    println!(
-                        "truncated: {} omitted {} write candidates",
-                        truncation["action"], truncation["omitted"]
-                    );
-                }
-                println!("select: spock generate FILE --model MODEL --test ID --json");
+                print!("{}", generated.text);
             }
-            if failed { ExitCode::from(crate::SPEC_ERROR) } else { ExitCode::SUCCESS }
+            if generated.failed { ExitCode::from(crate::SPEC_ERROR) } else { ExitCode::SUCCESS }
         }
         Err(why) => {
             eprintln!("error: {why}");
