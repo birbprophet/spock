@@ -1,4 +1,4 @@
-//! Recursive model discovery shared by `check` and `test`.
+//! Recursive source discovery shared by `check`, `test` and `fmt`.
 
 use std::{
     fs,
@@ -11,6 +11,12 @@ const DEFAULT_DIR: &str = "spec";
 pub(crate) struct SpecFile {
     path: PathBuf,
     explicit: bool,
+}
+
+impl SpecFile {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 pub(crate) enum Task {

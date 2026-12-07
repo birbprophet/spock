@@ -93,6 +93,12 @@ fail. It runs from Cargo or npm, in Vitest, in the browser and in Cloudflare Wor
 `check` reports actual outcomes; `test` compares them with each model's `expect`.
 Pass a file to `check`, or files and directories to `test`, to choose a different scope.
 
+On main, `spock fmt` formats every `.spock` file under `./spec`, including helper libraries.
+Use `spock fmt spec/ examples/foo.spock` for explicit paths, `spock fmt --check` in CI
+(exit 1 when formatting differs), or `spock fmt -` for stdin-to-stdout editor integration.
+It preserves comments and meaning; invalid syntax prevents batch writes. Formatting is
+not a model check. This command is not yet in the published 0.13.0 release.
+
 ## Install
 
 ```console

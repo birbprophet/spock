@@ -25,6 +25,7 @@
 //! so. `--no-cache` checks without it, and `--cache-dir DIR` (or `SPOCK_CACHE_DIR`) moves
 //! it from the user's cache directory.
 
+mod fmt_cmd;
 mod generate;
 mod prove;
 mod source;
@@ -72,6 +73,10 @@ enum Command {
     /// same options before (RFD0002). With `--symbolic`, runs bounded symbolic model checking
     /// via SMT up to `--depth` steps (RFD0009).
     Check(CheckArgs),
+    /// Format .spock files; without paths, recursively format ./spec.
+    ///
+    /// Use --check for CI, or - to format stdin to stdout. Invalid source is never written.
+    Fmt(fmt_cmd::Args),
     /// Prove a model's invariants by induction using an external SMT solver (RFD0009).
     ///
     /// Splits initiation, consecution (per action and conjunct), safety, and step properties
@@ -156,6 +161,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Check(args)) => check(args),
+        Some(Command::Fmt(args)) => fmt_cmd::run(args),
         Some(Command::Prove(args)) => prove::run(args),
         Some(Command::Trace(args)) => trace::run(args),
         Some(Command::Types(args)) => types_cmd::run(args),

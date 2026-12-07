@@ -27,7 +27,7 @@ The command is `spock`. Bare `spock` runs `spock test` recursively under `./spec
 `spock check` without a file checks every model under `./spec` too, reporting actual
 outcomes rather than comparing them with `expect`.
 `spock skill` prints this file. `spock check --help`, `spock prove --help`,
-`spock test --help` and `spock trace --help` list every option.
+`spock test --help`, `spock trace --help` and `spock fmt --help` list every option.
 
 ## Work in this order
 
@@ -377,6 +377,15 @@ A model picks the values to check with and what must hold. A file may have sever
   `len() <= 1`, `len() == 1`, and `len() >= 2` are supported directly; for larger
   cardinalities, write `all`/`any` quantifiers.
 
+## Formatting
+
+`spock fmt` uses four spaces, a 100-column target and LF endings. It preserves comments,
+literal spellings, parentheses and item order. It does not rewrite the language, sort
+imports or require models to type-check. Invalid syntax in a selected file prevents
+batch writes. Write mode refuses changed read-only files and file symlinks; check mode
+can inspect them. Each replacement is atomic, but the batch is not a transaction. These
+commands are available on main, not in the published 0.13.0 release.
+
 ## Running checks
 
 | Command | Does |
@@ -391,6 +400,9 @@ A model picks the values to check with and what must hold. A file may have sever
 | `spock test [PATHS...]` | runs every model in files/dirs in parallel against its `expect`; defaults to `./spec` |
 | `spock trace FILE TRACE` | checks a run log (file or `-` for stdin) against a model |
 | `spock types FILE [--model NAME]` | writes TypeScript declarations for that model's JSON trace events to stdout |
+| `spock fmt [PATHS...]` | formats files/directories recursively; defaults to `./spec`, including helper libraries |
+| `spock fmt --check [PATHS...]` | does not write; exits 1 if any selected source needs formatting |
+| `spock fmt -` | formats stdin to stdout, without loading imports or checking models |
 | `--filter SUBSTR` | `spock test`: run only models whose `FILE MODEL` contains SUBSTR |
 | `--workers N` | uses N threads, one per core by default |
 | `--max-distinct N` | stops with an error after N distinct states |
@@ -400,7 +412,7 @@ A model picks the values to check with and what must hold. A file may have sever
 | Exit code | Means |
 |---|---|
 | 0 | nothing is violated; for `spock test`, all match; for `spock trace`, a behavior matches; for `spock prove`, all obligations proved |
-| 1 | `spock test`: one or more models didn't match their `expect` |
+| 1 | `spock test`: one or more models didn't match their `expect`; `spock fmt --check`: formatting differs |
 | 10 | an assumption is false |
 | 11 | a deadlock |
 | 12 | an invariant, inductive obligation, or field range is violated |
@@ -408,7 +420,7 @@ A model picks the values to check with and what must hold. A file may have sever
 | 14 | `spock trace`: no behavior matches the trace |
 | 15 | `spock prove` / `--symbolic`: solver returned `unknown` or timed out |
 | 16 | `spock trace`: trace conformed to the model, but failed a coverage gate |
-| 150 | an error in the spec or the trace, or while checking |
+| 150 | an error in the spec or the trace, or while checking or formatting |
 | 2 | the command line is wrong |
 
 - `spock check --gpu` JIT-compiles bit-packed exact-state kernels to Apple Silicon Metal
