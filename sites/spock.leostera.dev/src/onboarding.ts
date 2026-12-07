@@ -144,25 +144,27 @@ destructive operations, or unbounded work. Ask separately when those are needed.
 
 ## Workflow in a project
 
-1. Put specs in \`specs/<protocol>.spock\` with concrete models for \`spock check\` and abstract
+1. Put specs in \`spec/<protocol>.spock\` with concrete models for \`spock check\` and abstract
    (open \`type\`/\`const\`) models for \`spock prove\`, with \`expect = ok;\` or
    \`expect = invariant(State::foo);\` expectations.
 2. Run every spec and model in one command:
 
 \`\`\`sh
-spock test specs/
+spock test spec/
 \`\`\`
 
    \`spock test\` runs concrete models through the compiled model checker and abstract models
-   through \`spock prove\`, caching unchanged results automatically.
+   through \`spock prove\`, caching unchanged results automatically. Passing \`spec/\`
+   explicitly also works with releases that do not default to \`./spec\`. Consult the
+   installed \`spock skill\` before relying on bare commands.
 
 3. Check a single model on CPU, GPU (Metal on macOS / CUDA on Linux), or symbolically:
 
 \`\`\`sh
-spock check specs/protocol.spock --model small
-spock check --gpu specs/protocol.spock --model large
-spock prove specs/protocol.spock --model any_n --triage-depth 6
-spock check specs/protocol.spock --model any_n --symbolic --depth 8
+spock check spec/protocol.spock --model small
+spock check --gpu spec/protocol.spock --model large
+spock prove spec/protocol.spock --model any_n --triage-depth 6
+spock check spec/protocol.spock --model any_n --symbolic --depth 8
 \`\`\`
 
 4. Instrument the real implementation, then connect its logs to the test plugin.
@@ -200,7 +202,7 @@ console.info({ action: "cancel", args: [], state: { free: stock.free, held: stoc
 
 ## Keep verifying
 
-Run \`spock test specs/\` whenever a protocol, state machine, or implementation changes. If a
+Run \`spock test spec/\` whenever a protocol, state machine, or implementation changes. If a
 trace diverges from the spec, fix the code or update and re-prove the spec first—never weaken
 an invariant to hide a bug. When a modeled action or field changes, update its instrumentation
 and trace test in the same change. Add this rule to the project's \`AGENTS.md\`.

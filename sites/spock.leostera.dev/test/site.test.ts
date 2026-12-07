@@ -46,6 +46,22 @@ describe('spock.leostera.dev worker', () => {
     expect(txt).not.toMatch(/\(v0\.\d+\)/);
   });
 
+  test('project onboarding uses spec/ and keeps explicit paths for released CLIs', async () => {
+    const guide = await handle(new Request('https://spock.leostera.dev/install.md'))!.text();
+    const workflow = guide.slice(guide.indexOf('## Workflow in a project'));
+    expect(workflow).toContain('spec/<protocol>.spock');
+    for (const command of [
+      'spock test spec/',
+      'spock check spec/protocol.spock --model small',
+      'spock check --gpu spec/protocol.spock --model large',
+      'spock prove spec/protocol.spock --model any_n --triage-depth 6',
+      'spock check spec/protocol.spock --model any_n --symbolic --depth 8',
+    ]) expect(workflow).toContain(command);
+    expect(workflow).not.toContain('specs/');
+    expect(workflow).toContain('releases that do not default to `./spec`');
+    expect(workflow).toContain('installed `spock skill` before relying on bare commands');
+  });
+
   test('setup asks before starting a spec-driven bug hunt and preserves proof boundaries', async () => {
     const guide = await handle(new Request('https://spock.leostera.dev/install.md'))!.text();
     const consent = guide.indexOf('## Choose how far to go');
