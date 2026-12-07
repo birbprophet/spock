@@ -89,6 +89,10 @@ cores, or run exactly on Apple and NVIDIA GPUs. An unchanged check answers from 
 `spock test` checks every model in CI against what it expects, including models that must
 fail. It runs from Cargo or npm, in Vitest, in the browser and in Cloudflare Workers.
 
+`spock check` and `spock test` recursively discover every model under `./spec` by default.
+`check` reports actual outcomes; `test` compares them with each model's `expect`.
+Pass a file to `check`, or files and directories to `test`, to choose a different scope.
+
 ## Install
 
 ```console

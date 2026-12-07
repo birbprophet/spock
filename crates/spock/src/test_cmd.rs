@@ -2,7 +2,6 @@
 //! parallel, checking each against its `expect` setting (default `ok`).
 
 use std::{
-    fs,
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{
@@ -20,11 +19,14 @@ use spock_report::Sources;
 use spock_smt::{ObligationKind, ProveOptions, ProveOutcome, ProveReport};
 use spock_types::{Expect, Loaded};
 
-use crate::{SPEC_ERROR, in_color};
+use crate::{
+    SPEC_ERROR, in_color,
+    specs::{self, Task, collect_tasks, discover_files},
+};
 
 #[derive(clap::Args)]
 pub struct TestArgs {
-    /// `.spock` files or directories to search [default: current directory].
+    /// `.spock` files or directories to search recursively [default: ./spec].
     paths: Vec<PathBuf>,
     /// Run only models whose `FILE MODEL` contains SUBSTR.
     #[arg(long, value_name = "SUBSTR")]
@@ -44,13 +46,6 @@ pub struct TestArgs {
     /// Keep the cache in DIR [default: $SPOCK_CACHE_DIR, else the user's cache directory].
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
-}
-
-enum Task {
-    /// A file that couldn't be read or parsed, or an explicit file with no models.
-    FileError { spec: String, message: String, detail: String },
-    /// One model of a parsed file.
-    Model { spec: String, source: String, model: String },
 }
 
 struct CaseResult {
@@ -101,8 +96,9 @@ struct JsonCase {
 
 pub fn run(args: TestArgs) -> ExitCode {
     let start = Instant::now();
-    let roots = if args.paths.is_empty() { vec![PathBuf::from(".")] } else { args.paths };
-    let files = match discover_files(&roots) {
+    let discovered =
+        if args.paths.is_empty() { specs::default_files() } else { discover_files(&args.paths) };
+    let files = match discovered {
         Ok(files) => files,
         Err(message) => {
             eprintln!("error: {message}");
@@ -198,96 +194,6 @@ pub fn run(args: TestArgs) -> ExitCode {
     if failed == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-/// Discovered `.spock` files, each paired with whether it was named explicitly on the CLI.
-fn discover_files(roots: &[PathBuf]) -> Result<Vec<(PathBuf, bool)>, String> {
-    let mut found = Vec::new();
-    for root in roots {
-        if !root.exists() {
-            return Err(format!("{}: no such file or directory", root.display()));
-        }
-        if root.is_file() {
-            found.push((root.clone(), true));
-        } else if root.is_dir() {
-            let mut in_dir = Vec::new();
-            walk_dir(root, &mut in_dir)?;
-            in_dir.sort();
-            found.extend(in_dir.into_iter().map(|p| (p, false)));
-        }
-    }
-    Ok(found)
-}
-
-fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if path.is_dir() {
-            if name.starts_with('.') || matches!(name.as_ref(), "target" | "node_modules" | "dist")
-            {
-                continue;
-            }
-            walk_dir(&path, out)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("spock") {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
-fn collect_tasks(files: &[(PathBuf, bool)], filter: Option<&str>, color: bool) -> Vec<Task> {
-    let mut tasks = Vec::new();
-    for (path, explicit) in files {
-        let spec = display_path(path);
-        let source = match fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(err) => {
-                tasks.push(Task::FileError {
-                    spec: spec.clone(),
-                    message: err.to_string(),
-                    detail: format!("{spec}: {err}\n"),
-                });
-                continue;
-            }
-        };
-        let parsed = match spock_syntax::parse(&source) {
-            Ok(f) => f,
-            Err(diag) => {
-                let detail =
-                    spock_report::diagnostics(std::slice::from_ref(&diag), &spec, &source, color);
-                tasks.push(Task::FileError { spec, message: diag.message, detail });
-                continue;
-            }
-        };
-        let models = spock_types::models(&parsed);
-        if models.is_empty() {
-            if *explicit {
-                tasks.push(Task::FileError {
-                    spec: spec.clone(),
-                    message: "this file has no model".into(),
-                    detail: format!("{spec}: this file has no model\n"),
-                });
-            }
-            continue;
-        }
-        for model in models {
-            let label = format!("{spec} {model}");
-            if filter.is_some_and(|f| !label.contains(f)) {
-                continue;
-            }
-            tasks.push(Task::Model { spec: spec.clone(), source: source.clone(), model });
-        }
-    }
-    tasks
-}
-
-fn display_path(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    s.strip_prefix("./").unwrap_or(&s).to_owned()
-}
-
 fn load_error(spec: &str, model: &str, message: String, detail: String) -> CaseResult {
     CaseResult {
         spec: spec.to_owned(),
@@ -329,7 +235,7 @@ fn run_task(
     color: bool,
 ) -> CaseResult {
     match task {
-        Task::FileError { spec, message, detail } => {
+        Task::FileError { spec, message, detail, .. } => {
             load_error(spec, "", message.clone(), detail.clone())
         }
         Task::Model { spec, source, model } => {

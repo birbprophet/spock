@@ -1,5 +1,7 @@
 //! The `spock` command.
 //!
+//! With no file/path, `spock check` and `spock test` recursively run models under `./spec`.
+//!
 //! `spock check X.spock [--model NAME] [--workers N] [--max-distinct N] [--json]` checks a model
 //! of a `.spock` file with the compiled engine (RFD0001, RFD0004), and prints what it found:
 //! for people, or as RFD0003's JSON report. `--ir` prints the model's IR instead, for working on
@@ -26,6 +28,7 @@
 mod generate;
 mod prove;
 mod source;
+mod specs;
 mod test_cmd;
 mod trace;
 mod types_cmd;
@@ -47,7 +50,7 @@ const SKILL: &str = include_str!("../SKILL.md");
 
 /// 🖖 Spock: a modern, statically typed, natively compiled model checking and proof language.
 ///
-/// With no subcommand, runs `spock test` across `.spock` files in the current directory
+/// With no subcommand, runs `spock test` across `.spock` files under `./spec`
 /// (or any paths and test options passed directly, as `spock`, `spock specs/`, or
 /// `spock --filter foo`).
 #[derive(clap::Parser)]
@@ -61,7 +64,7 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Check a model of a `.spock` file.
+    /// Check a model of a `.spock` file, or every model under `./spec`.
     ///
     /// The exit code is TLC's: 0 when nothing is violated, 10 a false assumption, 11 a
     /// deadlock, 12 an invariant, 13 a property, 150 an error in the spec or while checking it.
@@ -105,8 +108,8 @@ enum Command {
 
 #[derive(clap::Args)]
 struct CheckArgs {
-    /// The `.spock` file.
-    spec: String,
+    /// The `.spock` file; omitted, recursively check every model under ./spec.
+    spec: Option<String>,
     /// The model to check, which a file with one model needn't name.
     #[arg(long, value_name = "NAME")]
     model: Option<String>,
@@ -116,7 +119,7 @@ struct CheckArgs {
     /// Stop with an error once N distinct states are found.
     #[arg(long, value_name = "N")]
     max_distinct: Option<u64>,
-    /// Print the report as JSON (RFD0003).
+    /// Print one JSON report per model (RFD0003); multiple reports are JSON lines.
     #[arg(long)]
     json: bool,
     /// Print the model's IR instead of checking it.
@@ -217,25 +220,77 @@ fn load_with(
 }
 
 fn check(args: CheckArgs) -> ExitCode {
+    match args.spec.as_deref() {
+        Some(spec) => check_model(spec, args.model.as_deref(), &args),
+        None => check_specs(&args),
+    }
+}
+
+fn check_specs(args: &CheckArgs) -> ExitCode {
+    let files = match specs::default_files() {
+        Ok(files) => files,
+        Err(message) => {
+            eprintln!("error: {message}");
+            return ExitCode::from(SPEC_ERROR);
+        }
+    };
+    let tasks = specs::collect_tasks(&files, None, in_color(&std::io::stderr()));
+    let mut exit = ExitCode::SUCCESS;
+    let mut ran = false;
+    for task in tasks {
+        let code = match task {
+            specs::Task::FileError { spec, message, detail, location } => {
+                if args.json {
+                    println!(
+                        "{}",
+                        json::spec_error(&spec, args.model.as_deref(), &message, location)
+                    );
+                }
+                eprint!("{detail}");
+                ExitCode::from(SPEC_ERROR)
+            }
+            specs::Task::Model { spec, model, .. } => {
+                if args.model.as_deref().is_some_and(|selected| selected != model) {
+                    continue;
+                }
+                if !args.json {
+                    println!("checking {spec} {model}");
+                }
+                check_model(&spec, Some(&model), args)
+            }
+        };
+        ran = true;
+        // A spec error takes precedence; otherwise retain the first failure while
+        // continuing through the entire suite in discovery order.
+        if code == ExitCode::from(SPEC_ERROR) || exit == ExitCode::SUCCESS {
+            exit = code;
+        }
+    }
+    if !ran {
+        match &args.model {
+            Some(model) => eprintln!("no models named `{model}` found in ./spec"),
+            None => eprintln!("no models found in ./spec"),
+        }
+        return ExitCode::from(SPEC_ERROR);
+    }
+    exit
+}
+
+fn check_model(spec: &str, model: Option<&str>, args: &CheckArgs) -> ExitCode {
     let defaults = Options::default();
     let options = Options {
         workers: args.workers.map_or(defaults.workers, |n| n as usize),
         progress: true,
         max_distinct: args.max_distinct,
     };
-    let cache = if args.no_cache { None } else { args.cache_dir.or_else(Cache::default_path) };
-    let spec = args.spec.as_str();
-    let loaded = if args.symbolic {
-        load_abstract(spec, args.model.as_deref())
-    } else {
-        load(spec, args.model.as_deref())
-    };
+    let cache =
+        if args.no_cache { None } else { args.cache_dir.clone().or_else(Cache::default_path) };
+    let loaded = if args.symbolic { load_abstract(spec, model) } else { load(spec, model) };
     let (source, program) = match loaded {
         Ok(loaded) => loaded,
         Err(not) => {
             if args.json {
-                let json =
-                    json::spec_error(spec, args.model.as_deref(), &not.message, not.location);
+                let json = json::spec_error(spec, model, &not.message, not.location);
                 println!("{json}");
             }
             eprint!("{}", not.text);

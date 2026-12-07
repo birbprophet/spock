@@ -23,7 +23,9 @@ $ cargo install --locked spock-cli
 Or from npm / Bun (prebuilt binaries for macOS, Linux and Windows): `bun add -D spock-cli`
 and then `bun run spock`.
 
-The command is `spock`. Bare `spock` runs `spock test` on the current directory.
+The command is `spock`. Bare `spock` runs `spock test` recursively under `./spec`.
+`spock check` without a file checks every model under `./spec` too, reporting actual
+outcomes rather than comparing them with `expect`.
 `spock skill` prints this file. `spock check --help`, `spock prove --help`,
 `spock test --help` and `spock trace --help` list every option.
 
@@ -379,19 +381,20 @@ A model picks the values to check with and what must hold. A file may have sever
 
 | Command | Does |
 |---|---|
-| `spock` | defaults to `spock test` across `.` (skips dotfiles, `target`, `node_modules`, `dist`) |
+| `spock` | defaults to `spock test` recursively under `./spec` |
+| `spock check` | recursively checks every model under `./spec`; `--model NAME` selects matching names across files |
 | `spock check FILE` | checks the file's only model |
 | `spock check FILE --model NAME` | checks one model of several |
 | `spock check FILE --gpu` | GPU-accelerated exact-state check (Apple Silicon Metal / Linux CUDA; automatic CPU fallback) |
 | `spock check FILE --symbolic --depth N` | bounded symbolic model checking via SMT up to N steps |
 | `spock prove FILE [--model NAME]` | automatic inductive proof (pure-Rust EPR + Z3/cvc5) |
-| `spock test [PATHS...]` | runs every model in files/dirs in parallel against its `expect` |
+| `spock test [PATHS...]` | runs every model in files/dirs in parallel against its `expect`; defaults to `./spec` |
 | `spock trace FILE TRACE` | checks a run log (file or `-` for stdin) against a model |
 | `spock types FILE [--model NAME]` | writes TypeScript declarations for that model's JSON trace events to stdout |
 | `--filter SUBSTR` | `spock test`: run only models whose `FILE MODEL` contains SUBSTR |
 | `--workers N` | uses N threads, one per core by default |
 | `--max-distinct N` | stops with an error after N distinct states |
-| `--json` | prints the report as one JSON object |
+| `--json` | prints one JSON report; default `spock check --json` emits one report per model as JSON lines |
 | `--no-cache` | checks again, even when the cache has the answer |
 
 | Exit code | Means |
