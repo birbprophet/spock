@@ -185,7 +185,9 @@ impl Encoded<'_> {
         match &self.program.tys[ty.index()] {
             spock_ir::Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
             spock_ir::Type::Bool => "Bool".to_owned(),
-            spock_ir::Type::Int | spock_ir::Type::Range { .. } => "Int".to_owned(),
+            spock_ir::Type::Int | spock_ir::Type::Nat | spock_ir::Type::Range { .. } => {
+                "Int".to_owned()
+            }
             spock_ir::Type::Def(id) => format!("T_{}", id.0),
             spock_ir::Type::Tuple(_) => format!("Tup_{}", self.canonical_tys[ty.index()].0),
             spock_ir::Type::Set(elem) => format!("(Array {} Bool)", self.sort(*elem)),
@@ -352,7 +354,7 @@ fn erase_ty(p: &Program, ty: Ty) -> ErasedTy {
     match &p.tys[ty.index()] {
         Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
         Type::Bool => ErasedTy::Bool,
-        Type::Int | Type::Range { .. } => ErasedTy::Int,
+        Type::Int | Type::Nat | Type::Range { .. } => ErasedTy::Int,
         Type::Def(id) => ErasedTy::Def(*id),
         Type::Set(e) => ErasedTy::Set(Box::new(erase_ty(p, *e))),
         Type::Map(k, v) => ErasedTy::Map(Box::new(erase_ty(p, *k)), Box::new(erase_ty(p, *v))),
@@ -600,7 +602,7 @@ impl<'p> Encoder<'p> {
         match &self.p.tys[ty.index()] {
             Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
             Type::Bool => "Bool".to_owned(),
-            Type::Int | Type::Range { .. } => "Int".to_owned(),
+            Type::Int | Type::Nat | Type::Range { .. } => "Int".to_owned(),
             Type::Def(id) => format!("T_{}", id.0),
             Type::Set(elem) => format!("(Array {} Bool)", self.sort(*elem)),
             Type::Map(k, v) => format!("(Array {} Opt_{})", self.sort(*k), self.canon(*v).0),
@@ -829,7 +831,7 @@ impl<'p> Encoder<'p> {
     fn collect_dt_deps(&self, ty: Ty, out: &mut Vec<DtNode>) {
         match &self.p.tys[ty.index()] {
             Type::BitVec(_) => {}
-            Type::Bool | Type::Int | Type::Range { .. } => {}
+            Type::Bool | Type::Int | Type::Nat | Type::Range { .. } => {}
             Type::Def(id) => {
                 if matches!(
                     self.p.types[id.index()].kind,
@@ -959,7 +961,8 @@ impl<'p> Encoder<'p> {
                 }
                 let need = match &self.p.tys[i] {
                     Type::Bool | Type::Int | Type::BitVec(_) => false,
-                    Type::Range { .. } => true,
+                    // A `Nat` has no upper bound here: only `0 <= x` (RFD0018).
+                    Type::Range { .. } | Type::Nat => true,
                     Type::Set(e) | Type::Seq(e) => flags[e.index()],
                     Type::Map(k, v) => flags[k.index()] || flags[v.index()],
                     Type::Tuple(es) => es.iter().any(|e| flags[e.index()]),
@@ -1046,7 +1049,7 @@ impl<'p> Encoder<'p> {
                 TypeDefKind::Atoms(_) | TypeDefKind::Abstract => {}
             },
             Type::BitVec(_) => return Err(bitvec_error(None)),
-            Type::Bool | Type::Int | Type::Range { .. } => {}
+            Type::Bool | Type::Int | Type::Nat | Type::Range { .. } => {}
         }
         let sort = self.sort(ty);
         let body = self.typeok_expr(ty, "x");
@@ -1060,6 +1063,7 @@ impl<'p> Encoder<'p> {
         match &self.p.tys[ty.index()] {
             Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
             Type::Bool | Type::Int => "true".to_owned(),
+            Type::Nat => format!("(<= 0 {var})"),
             Type::Range { lo, hi } => format!("(and (<= c_{} {var}) (<= {var} c_{}))", lo.0, hi.0),
             Type::Set(e) => {
                 if !self.ty_needs_typeok(*e) {
@@ -2032,7 +2036,7 @@ impl<'p> Encoder<'p> {
     fn enumerate_elements(&self, ty: Ty, limit: usize, allow_range: bool) -> Option<Vec<String>> {
         match &self.p.tys[ty.index()] {
             Type::Bool => Some(vec!["false".to_owned(), "true".to_owned()]),
-            Type::Int | Type::BitVec(_) | Type::Seq(_) => None,
+            Type::Int | Type::Nat | Type::BitVec(_) | Type::Seq(_) => None,
             Type::Range { lo, hi } => {
                 if !allow_range {
                     return None;
@@ -2194,7 +2198,7 @@ impl<'p> Encoder<'p> {
         match &self.p.tys[ty.index()] {
             Type::BitVec(_) => None,
             Type::Bool => Some(format!("(and (not {a}) {b})")),
-            Type::Int | Type::Range { .. } => Some(format!("(< {a} {b})")),
+            Type::Int | Type::Nat | Type::Range { .. } => Some(format!("(< {a} {b})")),
             Type::Tuple(es) => {
                 let ct = self.canon(ty).0;
                 let fields: Vec<(Ty, String, String)> = es
@@ -3765,7 +3769,10 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 // via `(forall o. cond(o) => ch <= o)`. Any other non-enumerable type cannot pin
                 // the least witness deterministically and is refused cleanly instead of picking an
                 // arbitrary witness (which would cause spurious violations in `--symbolic`).
-                if !matches!(self.enc.p.tys[lty.index()], Type::Int | Type::Range { .. }) {
+                if !matches!(
+                    self.enc.p.tys[lty.index()],
+                    Type::Int | Type::Nat | Type::Range { .. }
+                ) {
                     return Err(EncodeError::new(
                         "choose over this type or domain is not supported in SMT yet",
                         Some(e.span),
@@ -4389,6 +4396,11 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let Type::Map(_, vt) = self.enc.p.tys[args[0].ty.index()] else { unreachable!() };
                 let cv = self.enc.canon(vt).0;
                 Ok(format!("((_ is OptSome_{cv}) (select {m} {k}))"))
+            }
+            Builtin::ToNat => {
+                let n = self.expr(&args[0])?;
+                self.emit_eval_check("negative Nat", format!("(<= 0 {n})"));
+                Ok(n)
             }
             Builtin::Remove => {
                 let m = self.expr(&args[0])?;
@@ -5606,6 +5618,7 @@ fn expr_within_ty_in(
     match &e.kind {
         ExprKind::Int(n) => match &p.tys[dst.index()] {
             Type::Int => true,
+            Type::Nat => *n >= 0,
             Type::Range { lo, hi } => matches!(
                 (const_ints.get(lo), const_ints.get(hi)),
                 (Some(&a), Some(&b)) if a <= *n && *n <= b
@@ -5742,7 +5755,11 @@ fn ty_within(p: &Program, const_ints: &FxHashMap<ConstId, i64>, src: Ty, dst: Ty
     }
     match (&p.tys[src.index()], &p.tys[dst.index()]) {
         (Type::Bool, Type::Bool) | (Type::Int, Type::Int) => true,
-        (Type::Range { .. }, Type::Int) => true,
+        (Type::Range { .. } | Type::Nat, Type::Int) => true,
+        // Every `Nat`-typed term is `>= 0` (RFD0018): `ToNat` checks the only way in.
+        (Type::Nat, Type::Nat) => true,
+        (Type::Range { lo, .. }, Type::Nat) => const_ints.get(lo).is_some_and(|&lo| lo >= 0),
+        (Type::Int, Type::Nat) | (Type::Nat, Type::Range { .. }) => false,
         (Type::Range { lo: a, hi: b }, Type::Range { lo: c, hi: d }) => {
             if a == c && b == d {
                 return true;
@@ -6362,7 +6379,9 @@ fn ty_abstract_arity(
     visiting: &mut FxHashSet<usize>,
 ) -> SortArity {
     match &p.tys[ty.index()] {
-        Type::Bool | Type::Int | Type::BitVec(_) | Type::Range { .. } => SortArity::Finite(0),
+        Type::Bool | Type::Int | Type::Nat | Type::BitVec(_) | Type::Range { .. } => {
+            SortArity::Finite(0)
+        }
         Type::Def(tid) => type_def_abstract_arity(p, tid.index(), target_id, visiting),
         Type::Tuple(elems) => {
             let mut acc = SortArity::Finite(0);

@@ -42,6 +42,7 @@ mod bitvec;
 mod branching;
 mod history;
 mod make;
+mod nat;
 mod probability;
 mod refine;
 
@@ -156,6 +157,7 @@ fn lower_files(
         callables: HashMap::new(),
         options: HashMap::new(),
         option_inner: HashMap::new(),
+        sibling_tys: HashMap::new(),
         bound_consts: Vec::new(),
         closures: 0,
         steps_to: HashMap::new(),
@@ -460,6 +462,8 @@ struct Lowerer<'a> {
     callables: HashMap<String, Callable<'a>>,
     options: HashMap<Ty, TypeId>,
     option_inner: HashMap<TypeId, Ty>,
+    /// Memoized Nat-to-Int widening for sibling inference, including deep container types.
+    sibling_tys: HashMap<Ty, Ty>,
     /// Canonical range bound constants, keyed by span-stripped `(locals, value)` so identical
     /// inline ranges (`0..=2`, `0..N`, ...) share a single `Ty` and `Option<0..=2>` gets one
     /// canonical variant `TypeId` everywhere.
@@ -954,7 +958,7 @@ impl<'a> Lowerer<'a> {
 
     fn declare_type_name(&mut self, name: &ast::Ident, def: TypeName<'a>) -> R<()> {
         const BUILTIN: &[&str] =
-            &["Bool", "Int", "Set", "Map", "Seq", "Option", "Temporal", "Fairness"];
+            &["Bool", "Int", "Nat", "Set", "Map", "Seq", "Option", "Temporal", "Fairness"];
         if BUILTIN.contains(&name.text.as_str()) {
             return err(name.span, format!("{} is a built-in type", name.text));
         }
@@ -1118,7 +1122,7 @@ impl<'a> Lowerer<'a> {
         let name = path.last();
         if matches!(
             name.text.as_str(),
-            "Bool" | "Int" | "Set" | "Seq" | "Option" | "Map" | "Temporal" | "Fairness"
+            "Bool" | "Int" | "Nat" | "Set" | "Seq" | "Option" | "Map" | "Temporal" | "Fairness"
         ) || name.text.parse::<ir::bitvec::BitVecType>().is_ok()
         {
             return None;
@@ -1175,6 +1179,7 @@ impl<'a> Lowerer<'a> {
                 match name.text.as_str() {
                     "Bool" => arity(0).map(|_| self.bool_ty()),
                     "Int" => arity(0).map(|_| self.int_ty()),
+                    "Nat" => arity(0).map(|_| self.nat_ty()),
                     "Set" | "Seq" | "Option" => {
                         arity(1)?;
                         let inner = self.ty(&args[0])?;
@@ -1276,10 +1281,10 @@ impl<'a> Lowerer<'a> {
         Ok(id)
     }
 
-    /// The erased type: ranges read as `Int`, including inside `Option<..>`.
+    /// The erased type: ranges and `Nat` read as `Int`, including inside `Option<..>`.
     fn erase(&mut self, ty: Ty) -> Ty {
         match self.program.ty(ty).clone() {
-            Type::Range { .. } => self.int_ty(),
+            Type::Range { .. } | Type::Nat => self.int_ty(),
             Type::Def(id) => match self.option_inner.get(&id).copied() {
                 Some(inner) => {
                     let erased = self.erase(inner);
@@ -1308,34 +1313,40 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Whether converting a value of type `from` to `to` requires rebuilding an `Option`
-    /// constructor under a different `TypeId`.
-    fn needs_option_coerce(&self, from: Ty, to: Ty) -> bool {
+    /// constructor under a different `TypeId`, or an `Int` in it crossing a `Nat` boundary.
+    fn needs_coerce(&self, from: Ty, to: Ty) -> bool {
         if from == to {
             return false;
+        }
+        if self.narrows_to_nat(from, to) {
+            return true;
         }
         match (self.program.ty(from), self.program.ty(to)) {
             (Type::Def(a), Type::Def(b)) => {
                 a != b && self.option_inner.contains_key(a) && self.option_inner.contains_key(b)
             }
             (Type::Set(a), Type::Set(b)) | (Type::Seq(a), Type::Seq(b)) => {
-                self.needs_option_coerce(*a, *b)
+                self.needs_coerce(*a, *b)
             }
             (Type::Map(k1, v1), Type::Map(k2, v2)) => {
-                self.needs_option_coerce(*k1, *k2) || self.needs_option_coerce(*v1, *v2)
+                self.needs_coerce(*k1, *k2) || self.needs_coerce(*v1, *v2)
             }
             (Type::Tuple(as_), Type::Tuple(bs)) => {
-                as_.len() == bs.len()
-                    && as_.iter().zip(bs).any(|(a, b)| self.needs_option_coerce(*a, *b))
+                as_.len() == bs.len() && as_.iter().zip(bs).any(|(a, b)| self.needs_coerce(*a, *b))
             }
             _ => false,
         }
     }
 
     /// Rewrites `expr` (whose type is compatible with `want`) so any nested `Option<..>` values
-    /// carry `want`'s exact variant `TypeId`. No-op whenever `Option` `TypeId`s already match.
+    /// carry `want`'s exact variant `TypeId`, and any `Int` where `want` has a `Nat` crosses the
+    /// boundary. No-op whenever neither is needed.
     fn coerce_expr(&mut self, b: &mut Body, expr: ir::Expr, want: Ty) -> ir::Expr {
-        if !self.needs_option_coerce(expr.ty, want) {
+        if !self.needs_coerce(expr.ty, want) {
             return expr;
+        }
+        if self.narrows_to_nat(expr.ty, want) {
+            return self.nat_boundary(expr);
         }
         let span = expr.span.into_syntax();
         match (self.program.ty(expr.ty).clone(), self.program.ty(want).clone()) {
@@ -1431,15 +1442,19 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Whether `from` can be used where `to` is expected without mutating `program.types`:
-    /// ranges are compatible with `Int` (including inside `Option`, tuples, sets, and map values,
-    /// where mismatched `Option` `TypeId`s are rewritten by `coerce_expr`). `Seq` elements and
-    /// `Map` keys do not rewrite `Option` `TypeId`s.
+    /// ranges and `Nat` are compatible with `Int` (including inside `Option`, tuples, sets, and
+    /// map values, where mismatched `Option` `TypeId`s are rewritten and `Int`s checked into
+    /// `Nat`s by `coerce_expr`). `Seq` elements and `Map` keys are not rewritten, so there an
+    /// `Int` doesn't go where a `Nat` is expected.
     fn compatible(&self, from: Ty, to: Ty) -> bool {
         if from == to {
             return true;
         }
         match (self.program.ty(from), self.program.ty(to)) {
-            (Type::Int | Type::Range { .. }, Type::Int | Type::Range { .. }) => true,
+            (
+                Type::Int | Type::Range { .. } | Type::Nat,
+                Type::Int | Type::Range { .. } | Type::Nat,
+            ) => true,
             (Type::Def(a), Type::Def(b)) => {
                 if a == b {
                     return true;
@@ -1450,12 +1465,10 @@ impl<'a> Lowerer<'a> {
                 }
             }
             (Type::Set(a), Type::Set(b)) => self.compatible(*a, *b),
-            (Type::Seq(a), Type::Seq(b)) => {
-                self.compatible(*a, *b) && !self.needs_option_coerce(*a, *b)
-            }
+            (Type::Seq(a), Type::Seq(b)) => self.compatible(*a, *b) && !self.needs_coerce(*a, *b),
             (Type::Map(ka, va), Type::Map(kb, vb)) => {
                 self.compatible(*ka, *kb)
-                    && !self.needs_option_coerce(*ka, *kb)
+                    && !self.needs_coerce(*ka, *kb)
                     && self.compatible(*va, *vb)
             }
             (Type::Tuple(as_), Type::Tuple(bs)) => {
@@ -1474,7 +1487,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn is_int(&self, ty: Ty) -> bool {
-        matches!(self.program.ty(ty), Type::Int | Type::Range { .. })
+        matches!(self.program.ty(ty), Type::Int | Type::Range { .. } | Type::Nat)
     }
 
     fn struct_fields(&self, ty: Ty) -> Option<(TypeId, Vec<ir::Field>)> {
@@ -1879,6 +1892,7 @@ impl<'a> Lowerer<'a> {
                 );
             }
             self.expect_ty(lowered.ty, want, e.span)?;
+            self.reject_negative_nat(&lowered, want, e.span)?;
             return Ok(self.coerce_expr(b, lowered, want));
         }
         Ok(lowered)
@@ -1983,11 +1997,23 @@ impl<'a> Lowerer<'a> {
                 for (k, v) in pairs {
                     let k = self.expr(b, k, kt)?;
                     let v = self.expr(b, v, vt)?;
-                    kt = kt.or(Some(k.ty));
-                    vt = vt.or(Some(v.ty));
+                    kt = kt.or_else(|| Some(self.sibling_ty(k.ty)));
+                    vt = vt.or_else(|| Some(self.sibling_ty(v.ty)));
                     lowered.push((k, v));
                 }
-                let ty = self.intern(Type::Map(kt.expect("a key"), vt.expect("a value")));
+                let first = lowered.first().map(|(k, v): &(ir::Expr, ir::Expr)| (k.ty, v.ty));
+                let (Some((first_k, first_v)), None) = (first, want) else {
+                    let ty = self.intern(Type::Map(kt.expect("a key"), vt.expect("a value")));
+                    return Ok(self.mk(K::Map(lowered), ty, span));
+                };
+                // Without a type from where it is, the map's types are its pairs' shared ones.
+                let kt = self.join_siblings(first_k, lowered.iter().map(|(k, _)| k));
+                let vt = self.join_siblings(first_v, lowered.iter().map(|(_, v)| v));
+                let lowered = lowered
+                    .into_iter()
+                    .map(|(k, v)| (self.coerce_expr(b, k, kt), self.coerce_expr(b, v, vt)))
+                    .collect();
+                let ty = self.intern(Type::Map(kt, vt));
                 Ok(self.mk(K::Map(lowered), ty, span))
             }
             ExprKind::SetOf { value, binders, filter } => {
@@ -2104,6 +2130,7 @@ impl<'a> Lowerer<'a> {
                 let scrutinee = self.expr(b, scrutinee, None)?;
                 let mut lowered = Vec::new();
                 let mut ty = want;
+                let mut first = None;
                 // An arm that needs its type from where it is, such as `None`, takes it from a
                 // later arm, so the first arm that has a type of its own goes first.
                 let mut order: Vec<usize> = (0..arms.len()).collect();
@@ -2124,8 +2151,19 @@ impl<'a> Lowerer<'a> {
                     })();
                     b.leave();
                     let (pattern, body) = result?;
-                    ty = ty.or(Some(body.ty));
+                    if ty.is_none() {
+                        first = Some(body.ty);
+                        ty = Some(self.sibling_ty(body.ty));
+                    }
                     lowered.push((i, pattern, body));
+                }
+                if let Some(first) = first {
+                    let joined = self.join_siblings(first, lowered.iter().map(|(_, _, e)| e));
+                    ty = Some(joined);
+                    lowered = lowered
+                        .into_iter()
+                        .map(|(i, pattern, arm)| (i, pattern, self.coerce_expr(b, arm, joined)))
+                        .collect();
                 }
                 lowered.sort_by_key(|(i, _, _)| *i);
                 let lowered: Vec<(ir::Pattern, ir::Expr)> =
@@ -2187,7 +2225,8 @@ impl<'a> Lowerer<'a> {
         want.and_then(|w| f(self.program.ty(w)))
     }
 
-    /// Lowers items that must have one type: `want`, or the first item's.
+    /// Lowers items that must have one type: `want`, or the one they share, which is the first
+    /// item's with `Nat` read as `Int` where another item's type differs.
     fn same_type(
         &mut self,
         b: &mut Body,
@@ -2195,13 +2234,15 @@ impl<'a> Lowerer<'a> {
         want: Option<Ty>,
     ) -> R<(Vec<ir::Expr>, Ty)> {
         let mut ty = want;
+        let mut first = None;
         let mut pre = None;
         if ty.is_none()
-            && let Some((idx, first)) =
+            && let Some((idx, item)) =
                 items.iter().enumerate().find(|(_, i)| !self.needs_context(b, i))
         {
-            let lowered = self.expr(b, first, None)?;
-            ty = Some(lowered.ty);
+            let lowered = self.expr(b, item, None)?;
+            first = Some(lowered.ty);
+            ty = Some(self.sibling_ty(lowered.ty));
             pre = Some((idx, lowered));
         }
         let mut lowered = Vec::with_capacity(items.len());
@@ -2213,6 +2254,11 @@ impl<'a> Lowerer<'a> {
             };
             ty = ty.or(Some(item.ty));
             lowered.push(item);
+        }
+        if let Some(first) = first {
+            let joined = self.join_siblings(first, lowered.iter());
+            let lowered = lowered.into_iter().map(|item| self.coerce_expr(b, item, joined));
+            return Ok((lowered.collect(), joined));
         }
         Ok((lowered, ty.expect("an item")))
     }
@@ -2686,14 +2732,25 @@ impl<'a> Lowerer<'a> {
                 _ => err(method.span, "flatten is for a set of sets"),
             },
             (Type::Set(inner), "min" | "max") if self.is_int(inner) => {
-                builtin(self, b, if name == "min" { B::Min } else { B::Max }, &[], int, recv)
+                let ret = if matches!(self.program.ty(inner), Type::Nat) { inner } else { int };
+                builtin(self, b, if name == "min" { B::Min } else { B::Max }, &[], ret, recv)
+            }
+            (Type::Int | Type::Range { .. }, "to_nat") => {
+                let nat = self.nat_ty();
+                builtin(self, b, B::ToNat, &[], nat, recv)
             }
             (Type::Map(k, _), "keys") => {
                 let ty = self.intern(Type::Set(k));
                 builtin(self, b, B::Keys, &[], ty, recv)
             }
-            (Type::Map(k, _), "contains_key") => builtin(self, b, B::HasKey, &[k], bool_ty, recv),
-            (Type::Map(k, _), "remove") => builtin(self, b, B::Remove, &[k], recv_ty, recv),
+            (Type::Map(k, _), "contains_key") => {
+                let probe = self.probe_ty(k);
+                builtin(self, b, B::HasKey, &[probe], bool_ty, recv)
+            }
+            (Type::Map(k, _), "remove") => {
+                let probe = self.probe_ty(k);
+                builtin(self, b, B::Remove, &[probe], recv_ty, recv)
+            }
             (Type::Map(k, v), "update") => self.update_method(b, recv, args, &[k, v], span),
             (Type::Seq(t), "update") => self.update_method(b, recv, args, &[int, t], span),
             (Type::Seq(t), "push") => builtin(self, b, B::Push, &[t], recv_ty, recv),
@@ -2885,6 +2942,7 @@ impl<'a> Lowerer<'a> {
         // When `want` is unknown and the first branch needs context (e.g. `if c { None } else
         // { Some(x) }`), peek ahead to the first self-typed branch so every branch gets `ty`.
         let mut ty = want;
+        let mut first = None;
         let mut lowered_then: Vec<Option<ir::Expr>> = vec![None; branches.len()];
         let mut lowered_else: Option<ir::Expr> = None;
         if ty.is_none() && self.needs_context(b, &branches[0].1.tail) {
@@ -2892,12 +2950,14 @@ impl<'a> Lowerer<'a> {
             {
                 self.depth = saved + i * COST_ELIF;
                 let e = self.block(b, branches[i].1, None)?;
-                ty = Some(e.ty);
+                first = Some(e.ty);
+                ty = Some(self.sibling_ty(e.ty));
                 lowered_then[i] = Some(e);
             } else if !self.needs_context(b, final_else) {
                 self.depth = saved + (branches.len() - 1) * COST_ELIF;
                 let e = self.expr(b, final_else, None)?;
-                ty = Some(e.ty);
+                first = Some(e.ty);
+                ty = Some(self.sibling_ty(e.ty));
                 lowered_else = Some(e);
             }
         }
@@ -2907,7 +2967,10 @@ impl<'a> Lowerer<'a> {
             conds.push(self.expr(b, cond, Some(bool_ty))?);
             if lowered_then[i].is_none() {
                 let e = self.block(b, bl, ty)?;
-                ty = ty.or(Some(e.ty));
+                if ty.is_none() {
+                    first = Some(e.ty);
+                    ty = Some(self.sibling_ty(e.ty));
+                }
                 lowered_then[i] = Some(e);
             }
         }
@@ -2916,6 +2979,14 @@ impl<'a> Lowerer<'a> {
             Some(e) => e,
             None => self.expr(b, final_else, ty)?,
         };
+        if let Some(first) = first {
+            let branches = lowered_then.iter().flatten().chain(std::iter::once(&acc));
+            let joined = self.join_siblings(first, branches);
+            for then in lowered_then.iter_mut() {
+                *then = then.take().map(|e| self.coerce_expr(b, e, joined));
+            }
+            acc = self.coerce_expr(b, acc, joined);
+        }
         let mut out_ty = lowered_then[0].as_ref().expect("branch").ty;
         let int = self.int_ty();
         for branch in lowered_then.iter().flatten().chain(std::iter::once(&acc)) {
@@ -2979,21 +3050,25 @@ impl<'a> Lowerer<'a> {
                             format!("`in` takes a set, not a {}", self.show(r.ty)),
                         );
                     };
-                    (self.expr(b, lhs, Some(elem))?, r)
+                    let probe = self.probe_ty(elem);
+                    (self.expr(b, lhs, Some(probe))?, r)
                 };
                 Ok(mk(self, O::In, l, r, bool_ty))
             }
             _ => {
                 // `|`, `&`, `-` and `++` on sets and sequences give their operands' type, so
-                // the expected type is the operands'.
+                // the expected type is the operands'. `-` and `&` only drop elements, so a
+                // `Nat` they expect is checked on their result, not on what they drop.
                 let keeps = matches!(
                     op,
                     BinaryOp::Union | BinaryOp::Intersect | BinaryOp::Sub | BinaryOp::Concat
                 ) && want
                     .is_some_and(|w| matches!(self.program.ty(w), Type::Set(_) | Type::Seq(_)));
                 let (l, r) = if keeps {
-                    let l = self.expr(b, lhs, want)?;
-                    let r = self.expr(b, rhs, Some(l.ty))?;
+                    let left = want.map(|w| self.operand_ty(op, w));
+                    let l = self.expr(b, lhs, left)?;
+                    let right = self.operand_ty(op, l.ty);
+                    let r = self.expr(b, rhs, Some(right))?;
                     (l, r)
                 } else {
                     self.pair(b, lhs, rhs)?
@@ -3031,8 +3106,10 @@ impl<'a> Lowerer<'a> {
         self.depth = saved + tail.len() * COST_CHAIN;
         let res = (|| {
             let (l, r) = if keeps {
-                let l = self.expr(b, cur, want)?;
-                let r = self.expr(b, first_rhs, Some(l.ty))?;
+                let left = want.map(|w| self.operand_ty(op, w));
+                let l = self.expr(b, cur, left)?;
+                let right = self.operand_ty(op, l.ty);
+                let r = self.expr(b, first_rhs, Some(right))?;
                 (l, r)
             } else {
                 self.pair(b, cur, first_rhs)?
@@ -3041,7 +3118,8 @@ impl<'a> Lowerer<'a> {
             for (r_ast, link_span) in tail.into_iter().rev() {
                 self.depth -= COST_CHAIN;
                 let (l, r) = if keeps {
-                    let r = self.expr(b, r_ast, Some(acc.ty))?;
+                    let right = self.operand_ty(op, acc.ty);
+                    let r = self.expr(b, r_ast, Some(right))?;
                     (acc, r)
                 } else {
                     self.pair_rhs(b, acc, r_ast)?
@@ -3062,6 +3140,13 @@ impl<'a> Lowerer<'a> {
             return Ok(self.bv(op, vec![l, r], ty, span));
         }
         let (op, ty) = self.resolve_binary_op(op, l.ty, span)?;
+        let ty = if self.is_int(ty) {
+            self.arithmetic_ty(op, &l, &r, ty)
+        } else if matches!(op, ir::BinOp::Union | ir::BinOp::Concat) && l.ty != r.ty {
+            self.sibling_ty(ty)
+        } else {
+            ty
+        };
         Ok(self.mk(ir::ExprKind::Binary(op, Box::new(l), Box::new(r)), ty, span))
     }
 
@@ -3163,12 +3248,14 @@ impl<'a> Lowerer<'a> {
 
     /// Lowers the right operand of a pair whose left operand `l` is already lowered.
     fn pair_rhs(&mut self, b: &mut Body, l: ir::Expr, rhs: &Expr) -> R<(ir::Expr, ir::Expr)> {
-        let r = self.expr_inner(b, rhs, Some(l.ty))?;
-        self.expect_ty(r.ty, l.ty, rhs.span)?;
-        if self.needs_option_coerce(r.ty, l.ty) {
+        let context = self.sibling_ty(l.ty);
+        let r = self.expr_inner(b, rhs, Some(context))?;
+        self.expect_ty(r.ty, context, rhs.span)?;
+        if self.needs_coerce(r.ty, l.ty) || self.needs_coerce(l.ty, r.ty) {
             // Coerce both sides up to their erased common type (e.g. `Option<Int>`) so
             // comparing `Option<0..=3>` with `Option<Int>` never truncates an out-of-range
-            // `Option<Int>` value into a narrow range's `Option` type.
+            // `Option<Int>` value into a narrow range's `Option` type, and comparing a `Nat`
+            // with a negative `Int` is false rather than a failed boundary.
             let common = self.erase(l.ty);
             let l = self.coerce_expr(b, l, common);
             let r = self.coerce_expr(b, r, common);

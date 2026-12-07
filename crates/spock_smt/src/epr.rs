@@ -632,7 +632,7 @@ fn ty_in_epr(
 ) -> bool {
     match &program.tys[ty.index()] {
         Type::Bool => true,
-        Type::Int | Type::BitVec(_) | Type::Range { .. } | Type::Seq(_) => false,
+        Type::Int | Type::Nat | Type::BitVec(_) | Type::Range { .. } | Type::Seq(_) => false,
         Type::Tuple(tys) => tys.iter().all(|&t| ty_in_epr(program, t, forbid_abstract, visiting)),
         Type::Set(et) => key_ty_in_epr(program, *et, visiting),
         Type::Map(kt, vt) => {
@@ -668,6 +668,7 @@ fn key_ty_in_epr(program: &Program, ty: Ty, visiting: &mut FxHashSet<TypeId>) ->
     match &program.tys[ty.index()] {
         Type::Bool => true,
         Type::Int
+        | Type::Nat
         | Type::BitVec(_)
         | Type::Range { .. }
         | Type::Seq(_)
@@ -1340,7 +1341,12 @@ fn domain_has_abstract(program: &Program, dom: &Domain) -> bool {
 
 fn ty_contains_abstract(program: &Program, ty: Ty) -> bool {
     match &program.tys[ty.index()] {
-        Type::Bool | Type::Int | Type::BitVec(_) | Type::Range { .. } | Type::Seq(_) => false,
+        Type::Bool
+        | Type::Int
+        | Type::Nat
+        | Type::BitVec(_)
+        | Type::Range { .. }
+        | Type::Seq(_) => false,
         Type::Tuple(tys) => tys.iter().any(|&t| ty_contains_abstract(program, t)),
         Type::Set(et) => ty_contains_abstract(program, *et),
         Type::Map(kt, vt) => {

@@ -535,6 +535,14 @@ pub(crate) fn bitvec_eligibility(program: &Program) -> Result<(), Ineligible> {
     Ok(())
 }
 
+/// The GPU declines every model that uses `Nat`, before lowering any of it.
+pub(crate) fn nat_eligibility(program: &Program) -> Result<(), Ineligible> {
+    if program.uses_nat() {
+        return Err(Ineligible::new(crate::layout::NAT_REQUIRES_CPU));
+    }
+    Ok(())
+}
+
 /// Checks eligibility and lowers `program` to a `PackedProgram` with `int_bits` signed width
 /// and `seq_cap` bounded-sequence capacity.
 pub fn lower(
@@ -546,6 +554,7 @@ pub fn lower(
     skip_liveness: bool,
 ) -> Result<PackedProgram, Ineligible> {
     bitvec_eligibility(program)?;
+    nat_eligibility(program)?;
     probability_eligibility(program)?;
     branching_eligibility(program)?;
     if !skip_liveness && !program.model.properties.is_empty() {
@@ -3916,6 +3925,7 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<Sym, Ineligible> {
         match b {
             Builtin::BitVec(_) => Err(Ineligible::new(crate::layout::BITVEC_REQUIRES_CPU)),
+            Builtin::ToNat => Err(Ineligible::new(crate::layout::NAT_REQUIRES_CPU)),
             Builtin::Len => {
                 // Fold (lo..=hi).len() and (lo..hi).len() directly without materializing the range.
                 if let ExprKind::Builtin(rb @ (Builtin::RangeSet | Builtin::RangeSetExcl), rargs) =

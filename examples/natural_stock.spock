@@ -1,0 +1,36 @@
+// Nat expresses that stock is never negative; it is not a bounded range.
+// Check/prove the small model: spock check examples/natural_stock.spock
+//                            spock prove examples/natural_stock.spock
+// To prove this for arbitrary natural STOCK, remove the model's STOCK binding.
+// No extra nonnegative inductive invariant is needed: Nat supplies that fact.
+const STOCK: Nat;
+
+struct State { free: Nat, held: Nat }
+
+impl State {
+    action init() -> State { State { free: STOCK, held: 0 } }
+
+    action reserve(self) -> State {
+        require self.free > 0;
+        State { free: self.free - 1, held: self.held + 1 }
+    }
+
+    action cancel(self) -> State {
+        require self.held > 0;
+        State { free: self.free + 1, held: self.held - 1 }
+    }
+
+    action next(self) -> State { any { self.reserve(), self.cancel() } }
+
+    fn conservation(self) -> Bool { self.free + self.held == STOCK }
+    fn within_stock(self) -> Bool { self.held <= STOCK }
+}
+
+model two_units {
+    const STOCK = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [State::conservation, State::within_stock];
+    inductive = [State::conservation];
+    deadlock = false;
+}

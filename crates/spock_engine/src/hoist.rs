@@ -241,6 +241,7 @@ impl<'p> Hoist<'p> {
                     | Builtin::Slice
                     | Builtin::Min
                     | Builtin::Max
+                    | Builtin::ToNat
                     | Builtin::BitVec(_) => true,
                 },
                 ExprKind::Call(f, _) => {

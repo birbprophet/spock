@@ -1672,6 +1672,7 @@ fn encode_value_smt(enc: &Encoded<'_>, ty: spock_ir::Ty, val: &spock_ir::Value) 
     match (val, &enc.program.tys[ty.index()]) {
         (Value::Bool(b), Type::Bool) => Some(if *b { "true" } else { "false" }.to_owned()),
         (Value::Int(n), Type::Int | Type::Range { .. }) => Some(crate::encode::smt_int(*n)),
+        (Value::Int(n), Type::Nat) if *n >= 0 => Some(crate::encode::smt_int(*n)),
         (Value::Atom(tid, idx), Type::Def(expected)) if tid == expected => {
             Some(format!("T_{}_a{idx}", tid.0))
         }

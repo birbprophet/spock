@@ -1683,7 +1683,7 @@ extern "C" fn h_build_finish(ctx: *mut Ctx, b: i64, dst: i64, kind: i64, at: i64
     })
 }
 
-const OP1S: [Op1; 12] = [
+const OP1S: [Op1; 13] = [
     Op1::Not,
     Op1::Neg,
     Op1::Len,
@@ -1696,6 +1696,7 @@ const OP1S: [Op1; 12] = [
     Op1::Min,
     Op1::Max,
     Op1::CtorOf,
+    Op1::ToNat,
 ];
 
 extern "C" fn h_op1(ctx: *mut Ctx, op: i64, dst: i64, a: i64, at: i64) -> i64 {
