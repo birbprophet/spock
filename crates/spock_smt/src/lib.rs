@@ -15,6 +15,7 @@ mod cdcl;
 mod decode;
 mod encode;
 mod epr;
+mod evidence;
 mod progress;
 mod prove;
 mod sexp;
@@ -25,17 +26,17 @@ mod symbolic;
 
 pub use decode::DecodedState;
 pub use encode::EncodeError;
+pub use evidence::{CtiReachability, ObligationKind};
 pub use progress::{
     ObligationId, ObligationOutcome, ObligationPlan, ProofSource, ProveEvent, ProveObserver,
     ProvePhase, TriageEvent, TriageObserver, TriageVerdict,
 };
 pub use prove::{
-    Cti, Failure, ObligationKind, ProveOptions, ProveOutcome, ProveReport, UnknownObligation,
-    prove, prove_with_progress,
+    Cti, Failure, ProveOptions, ProveOutcome, ProveReport, UnknownObligation, prove,
+    prove_with_progress,
 };
 pub use solver::Solver;
 pub use symbolic::{
-    CtiReachability, SymbolicOptions, SymbolicOutcome, SymbolicReport, TriageOptions,
-    check_symbolic, triage_cti_reachability, triage_failure_ctis,
-    triage_failure_ctis_with_progress,
+    SymbolicOptions, SymbolicOutcome, SymbolicReport, TriageOptions, check_symbolic,
+    triage_cti_reachability, triage_failure_ctis, triage_failure_ctis_with_progress,
 };

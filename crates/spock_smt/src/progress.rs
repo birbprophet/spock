@@ -16,7 +16,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use serde::Serialize;
 
-use crate::{CtiReachability, ObligationKind};
+use crate::evidence::{CtiReachability, ObligationKind};
 
 /// Receives [`ProveEvent`]s while [`crate::prove_with_progress`] runs.
 ///

@@ -248,8 +248,13 @@ fn real_checker_results_are_equal_before_and_after_formatting() {
         .replace("self.x<3", "self.x<=3")
         .replace("expect=invariant(State::safe);", "expect=ok;");
     write(dir.path(), "peer.spock", &peer);
-    let check =
-        |path| run(dir.path(), &["check", path, "--json", "--workers", "1", "--no-cache"], None);
+    let check = |path| {
+        run(
+            dir.path(),
+            &["check", path, "--ignore-expect", "--json", "--workers", "1", "--no-cache"],
+            None,
+        )
+    };
     let before = [check("bug.spock"), check("peer.spock")];
     assert_eq!(before[0].status.code(), Some(12), "{:?}", before[0]);
     assert!(before[1].status.success(), "{:?}", before[1]);

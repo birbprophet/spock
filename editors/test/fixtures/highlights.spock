@@ -2,7 +2,9 @@
 /* outer λ model
    /* inner λ require */ still outer true
 */
+use lib/queue as q;
 const CAPACITY: Int = 2;
+const INITIAL: Nat = 0;
 type Visitor;
 struct State { inside: Set<Visitor>, ticks: u64 }
 impl State {

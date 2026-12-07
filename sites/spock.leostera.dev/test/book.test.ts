@@ -165,7 +165,8 @@ describe('The Little Checker — executable verification against Spock main', ()
             args.push('--model', chk.model);
           }
           if (chk.command === 'check' || chk.command === 'prove') {
-            args.push('--no-cache');
+            // These checks assert actual engine verdicts, not a regression model's expect.
+            args.push('--no-cache', '--ignore-expect');
           }
           if (chk.command === 'check') {
             args.push('--workers', '1');

@@ -169,6 +169,10 @@ checking checks the obligation; proofs establish it along with state TypeOK and
 the requested invariants/properties. This distinguishes a legitimate Nat
 hypothesis from an invalid negative computation.
 
+This increment adds Rust frontend/backend support and scoped conformance tests, not a
+new Lean theorem about Nat or a verification of the Rust checker. Existing Lean
+meta-theory and the bounded tests do not establish that implementation-correctness claim.
+
 A counter initialized at the native maximum can take additional symbolic steps
 without overflow; the corresponding CPU run reports overflow. Existing concrete
 counterexample decoding still uses i64-valued `Value::Int`, so an out-of-range

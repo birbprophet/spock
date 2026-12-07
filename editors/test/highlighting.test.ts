@@ -27,6 +27,9 @@ probe(lines[0], 'require', 'comment.line.double-slash.spock', 'spockLineComment'
 probe(lines[1], 'model', 'comment.block.spock', 'spockBlockComment');
 probe(lines[2], 'require', 'comment.block.spock', 'spockBlockComment');
 probe(lines[2], 'true', 'comment.block.spock', 'spockBlockComment');
+probe('use lib/queue as q;', 'use', 'keyword.declaration.spock', 'spockDeclaration');
+probe('use lib/queue as q;', 'lib/queue', 'entity.name.namespace.spock', 'spockModuleName');
+probe('use lib/queue as q;', 'queue', 'entity.name.namespace.spock', 'spockModuleName');
 probe('const CAPACITY: Int = 2;', 'const', 'keyword.declaration.spock', 'spockDeclaration');
 probe('const CAPACITY: Int = 2;', 'CAPACITY', 'entity.name.constant.spock', 'spockConstantName');
 probe('const CAPACITY: Int = 2;', 'Int', 'support.type.spock', 'spockType');
@@ -59,7 +62,7 @@ for (const punct of punctuation) {
 for (const literal of ['1_000', '0u8', '12i16', '4_294_967_295u32', '18446744073709551615u64']) {
   append(literal, 'constant.numeric.integer.spock', 'spockNumber');
 }
-for (const type of ['Bool', 'Int', 'Set', 'Map', 'Seq', 'Option', 'Temporal', 'Fairness', 'Self',
+for (const type of ['Bool', 'Int', 'Nat', 'Set', 'Map', 'Seq', 'Option', 'Temporal', 'Fairness', 'Self',
   'i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64']) append(type, 'support.type.spock', 'spockType');
 for (const constructor of ['Some', 'None']) append(constructor, 'constant.other.constructor.spock', 'spockConstructor');
 for (const call of ['eventually(x)', 'almost_surely(x)', 'possibly(x)', 'weak_previously(x)']) append(call, 'support.function.spock', 'spockBuiltin');

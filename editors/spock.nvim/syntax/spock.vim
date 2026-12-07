@@ -6,10 +6,10 @@ endif
 syntax case match
 syntax iskeyword 48-57,65-90,_,97-122
 syntax keyword spockDeclaration action const fn impl model spec struct type use
-syntax keyword spockControl all any as choose else for if in let match require
+syntax keyword spockControl all any as choose else exists for if in let match require
 syntax keyword spockSelf self
 syntax keyword spockBoolean true false
-syntax keyword spockType Bool Int Set Map Seq Option Temporal Fairness Self i8 i16 i32 i64 u8 u16 u32 u64
+syntax keyword spockType Bool Int Nat Set Map Seq Option Temporal Fairness Self i8 i16 i32 i64 u8 u16 u32 u64
 syntax keyword spockConstructor Some None
 syntax match spockFunction "\<[A-Za-z_][A-Za-z0-9_]*\>\ze\s*("
 syntax match spockBuiltin "\<\%(always\|eventually\|leads_to\|weakly_fair\|strongly_fair\|enabled\|steps_to\|maps\|one_of\|possibly\|possibly_fair\|inevitably\|within\|once\|historically\|previously\|weak_previously\|prev_distinct\|since\|almost_surely\)\>\ze\s*("
@@ -22,10 +22,12 @@ syntax match spockFunctionName "[A-Za-z_][A-Za-z0-9_]*" contained
 syntax match spockTypeName "[A-Za-z_][A-Za-z0-9_]*" contained
 syntax match spockModelName "[A-Za-z_][A-Za-z0-9_]*" contained
 syntax match spockConstantName "[A-Za-z_][A-Za-z0-9_]*" contained
+syntax match spockModuleName "[A-Za-z_][A-Za-z0-9_]*\%(/[A-Za-z_][A-Za-z0-9_]*\)*" contained
 syntax keyword spockDeclaration fn action nextgroup=spockFunctionName skipwhite
 syntax keyword spockDeclaration struct type impl nextgroup=spockTypeName skipwhite
 syntax keyword spockDeclaration model spec nextgroup=spockModelName skipwhite
 syntax keyword spockDeclaration const nextgroup=spockConstantName skipwhite
+syntax keyword spockDeclaration use nextgroup=spockModuleName skipwhite
 syntax keyword spockTodo TODO FIXME XXX contained
 syntax match spockLineComment "//.*$" contains=spockTodo
 syntax region spockBlockComment start="/\*" end="\*/" contains=spockBlockComment,spockTodo
@@ -47,6 +49,7 @@ highlight default link spockFunctionName Function
 highlight default link spockTypeName Type
 highlight default link spockModelName Type
 highlight default link spockConstantName Constant
+highlight default link spockModuleName Type
 highlight default link spockLineComment Comment
 highlight default link spockBlockComment Comment
 highlight default link spockTodo Todo

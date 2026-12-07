@@ -14,7 +14,7 @@ impl State {
     action next(self) -> State { Self { x: (self.x + 1) % 3 } }
     fn safe(self) -> Bool { self.x <= 2 }
 }
-model first { init = State::init; next = State::next; invariants = [State::safe]; }
+model first { init = State::init; next = State::next; invariants = [State::safe]; deadlock = false; }
 model second { ..first; }
 "#;
 const BUG: &str = r#"
@@ -26,7 +26,7 @@ impl State {
 }
 model bug {
     init = State::init; next = State::next;
-    invariants = [State::positive]; expect = invariant(State::positive);
+    invariants = [State::positive]; expect = invariant(State::positive); deadlock = false;
 }
 "#;
 
@@ -99,7 +99,7 @@ fn both_commands_and_bare_spock_recurse_only_into_spec() {
     let human = run(dir.path(), &["check"]);
     assert!(human.status.success(), "{human:?}");
     assert!(
-        String::from_utf8_lossy(&human.stdout).contains("checking spec/deep/nested/b.spock nested")
+        String::from_utf8_lossy(&human.stdout).contains("ok    spec/deep/nested/b.spock nested")
     );
 }
 
@@ -109,7 +109,9 @@ fn check_reports_real_outcomes_and_continues_after_an_expected_bug() {
     write(dir.path(), "spec/a_bug.spock", BUG);
     write(dir.path(), "spec/nested/z_good.spock", MODELS);
     let checked = run(dir.path(), &["check", "--json"]);
-    assert_eq!(checked.status.code(), Some(12), "{checked:?}");
+    assert_eq!(checked.status.code(), Some(0), "{checked:?}");
+    let raw = run(dir.path(), &["check", "--json", "--ignore-expect"]);
+    assert_eq!(raw.status.code(), Some(12), "{raw:?}");
     let cases = reports(&checked);
     assert_eq!(cases.len(), 3);
     assert_eq!(cases[0]["outcome"]["kind"], "invariant");
@@ -194,8 +196,9 @@ fn model_selection_and_explicit_paths_keep_their_meanings() {
     assert!(shared.status.success(), "{shared:?}");
     assert_eq!(reports(&shared).len(), 2);
     write(dir.path(), "explicit.spock", MODELS);
-    let ambiguous = run(dir.path(), &["check", "explicit.spock", "--json"]);
-    assert_eq!(ambiguous.status.code(), Some(150), "{ambiguous:?}");
+    let explicit_suite = run(dir.path(), &["check", "explicit.spock", "--json"]);
+    assert!(explicit_suite.status.success(), "{explicit_suite:?}");
+    assert_eq!(reports(&explicit_suite).len(), 2);
     let explicit = run(dir.path(), &["check", "explicit.spock", "--model", "first", "--json"]);
     assert!(explicit.status.success(), "{explicit:?}");
     assert_eq!(reports(&explicit)[0]["spec"], "explicit.spock");
@@ -244,10 +247,10 @@ fn directory_symlink_cycles_are_not_followed_but_file_symlinks_work() {
         let output = run(dir.path(), &[command, "--json"]);
         assert!(output.status.success(), "{output:?}");
         if command == "check" {
-            assert_eq!(reports(&output).len(), 4);
+            assert_eq!(reports(&output).len(), 2);
         } else {
             let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(summary["passed"], 4);
+            assert_eq!(summary["passed"], 2);
         }
     }
 }

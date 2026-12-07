@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use spock_ir::{self as ir, ActionId, ConstId, FnId, LocalId, Ty, Type, TypeDefKind, TypeId};
 use spock_syntax::{
-    Diagnostic, Span,
+    Diagnostic, Disk, Files, SourceRoot, Span,
     ast::{
         self, BinaryOp, Expr, ExprKind, FnItem, FnKind, Item, PatternKind, Quant, Stmt, TypeExpr,
         TypeExprKind,
@@ -48,8 +48,8 @@ mod refine;
 
 /// Lowers `model` (or the file's only model) and everything it uses to a program, or gives
 /// the errors it finds, in the order they are written: one for each constant, function and
-/// action with an error in its value or body, or else the first error of the file. The files
-/// `file` uses are read from `path`'s directory.
+/// action with an error in its value or body, or else the first error of the file. The modules
+/// `file` uses are read from disk, under the root [`SourceRoot::infer`] finds for `path`.
 pub fn lower(
     file: &ast::File,
     path: &str,
@@ -64,17 +64,20 @@ pub fn lower_with_expect(
     path: &str,
     model: Option<&str>,
 ) -> Result<crate::Loaded, Vec<Diagnostic>> {
-    lower_files_mode(file, path, model, false, &spock_syntax::Disk)
+    let root = SourceRoot::infer(path);
+    lower_graph(file, &Origin { path, root: &root, files: &Disk }, model, false)
 }
 
-/// As [`lower_with_expect`], reading `use`d files through `files`.
+/// As [`lower_with_expect`], reading modules through `files` under
+/// [`SourceRoot::infer`]. Use [`crate::load_entry`] to supply an explicit root.
 pub fn lower_with_expect_files(
     file: &ast::File,
     path: &str,
     model: Option<&str>,
-    files: &dyn spock_syntax::Files,
+    files: &dyn Files,
 ) -> Result<crate::Loaded, Vec<Diagnostic>> {
-    lower_files_mode(file, path, model, false, files)
+    let root = SourceRoot::infer(path);
+    lower_graph(file, &Origin { path, root: &root, files }, model, false)
 }
 
 /// As [`lower`], allowing unbound `type T;` and `const C: Ty;` declarations to stay abstract
@@ -93,22 +96,33 @@ pub fn lower_with_expect_abstract(
     path: &str,
     model: Option<&str>,
 ) -> Result<crate::Loaded, Vec<Diagnostic>> {
-    lower_files_mode(file, path, model, true, &spock_syntax::Disk)
+    let root = SourceRoot::infer(path);
+    lower_graph(file, &Origin { path, root: &root, files: &Disk }, model, true)
 }
 
-fn lower_files_mode(
+/// Where the file lowered is, and where the modules it uses are found (RFD0020).
+pub(crate) struct Origin<'a> {
+    /// The file's path, as diagnostics name it.
+    pub path: &'a str,
+    /// Where every `use` of the source graph names its module from.
+    pub root: &'a SourceRoot,
+    pub files: &'a dyn Files,
+}
+
+/// Lowers `file`, at `origin`, and the modules it uses, with abstract types and constants left
+/// abstract when `allow_abstract`.
+pub(crate) fn lower_graph(
     file: &ast::File,
-    path: &str,
+    origin: &Origin<'_>,
     model: Option<&str>,
     allow_abstract: bool,
-    reader: &dyn spock_syntax::Files,
 ) -> Result<crate::Loaded, Vec<Diagnostic>> {
-    lower_files(file, path, model, allow_abstract, reader).map_err(|errors| {
+    lower_files(file, origin, model, allow_abstract).map_err(|errors| {
         // A diagnostic without a file points into the file checked.
         errors
             .into_iter()
             .map(|mut d| {
-                if d.file.as_deref() == Some(path) {
+                if d.file.as_deref() == Some(origin.path) {
                     d.file = None;
                 }
                 d
@@ -119,15 +133,15 @@ fn lower_files_mode(
 
 fn lower_files(
     file: &ast::File,
-    path: &str,
+    origin: &Origin<'_>,
     model: Option<&str>,
     allow_abstract: bool,
-    reader: &dyn spock_syntax::Files,
 ) -> Result<crate::Loaded, Vec<Diagnostic>> {
     let one = |d: Diagnostic| vec![d];
     let model = resolve_model(file, model).map_err(one)?;
-    let sources = crate::files::read_used(file, path, reader).map_err(one)?;
-    let units = units(file, path, &sources).map_err(one)?;
+    let graph =
+        crate::files::read_graph(file, origin.path, origin.root, origin.files).map_err(one)?;
+    let units = units(file, origin.path, &graph).map_err(one)?;
     let mut files: Vec<String> = Vec::new();
     for unit in &units {
         if !files.contains(&unit.path) {
@@ -202,7 +216,7 @@ struct Unit<'a> {
 fn units<'a>(
     file: &'a ast::File,
     path: &str,
-    sources: &'a [crate::files::Source],
+    graph: &'a crate::files::Graph<'_>,
 ) -> R<Vec<Unit<'a>>> {
     let mut paths = vec![path.to_owned()];
     let mut units = vec![Unit {
@@ -227,8 +241,15 @@ fn units<'a>(
                 )
                 .in_file(&parent_path));
             }
-            let used_path = crate::files::used_path(&parent_path, u);
-            let source = sources.iter().find(|s| s.path == used_path).expect("read_used read it");
+            let Some(source) = graph.used(u) else {
+                let module = u.module.text();
+                return Err(Diagnostic::new(
+                    u.module.span,
+                    format!("internal error: `use {module}` wasn't read with the file using it"),
+                )
+                .in_file(&parent_path));
+            };
+            let used_path = source.path.clone();
             let index = match paths.iter().position(|p| *p == used_path) {
                 Some(i) => i,
                 None => {
@@ -491,6 +512,11 @@ const COST_STEP_STMT: usize = 1;
 const COST_ELIF: usize = 1;
 
 const COST_CHAIN: usize = 1;
+
+/// What a bound `any` outside a step is told: it is a choice of steps, not "there is"
+/// (RFD0019).
+const ANY_IS_A_CHOICE: &str =
+    "`any` chooses steps, in an action; for a Boolean quantifier write `exists x: T { .. }`";
 
 fn too_deep_message() -> String {
     too_deep_kind("expression")
@@ -853,7 +879,7 @@ impl<'a> Lowerer<'a> {
                 return Ok((ty, parent));
             }
         }
-        let file = &u.file.text;
+        let file = u.module.text();
         Err(Diagnostic::new(
             u.span,
             format!(
@@ -876,7 +902,7 @@ impl<'a> Lowerer<'a> {
                 return Ok((value, parent));
             }
         }
-        let file = &u.file.text;
+        let file = u.module.text();
         Err(Diagnostic::new(
             u.span,
             format!(
@@ -928,7 +954,7 @@ impl<'a> Lowerer<'a> {
                     };
                     return in_parent(Diagnostic::new(
                         span,
-                        format!("{}.spock has no {what} to give", u.file.text),
+                        format!("{}.spock has no {what} to give", u.module.text()),
                     ));
                 }
             }
@@ -2190,9 +2216,9 @@ impl<'a> Lowerer<'a> {
                                 span,
                             ))
                         }
-                        _ => Ok(self.mk(
+                        Quant::All | Quant::Exists => Ok(self.mk(
                             K::Quant {
-                                exists: *quant == Quant::Any,
+                                exists: *quant == Quant::Exists,
                                 binders: lowered,
                                 body: Box::new(body),
                             },
@@ -2204,10 +2230,11 @@ impl<'a> Lowerer<'a> {
                 b.leave();
                 result
             }
-            ExprKind::AnyOf(_) => err(
+            ExprKind::Any { binders, .. } if binders.is_empty() => err(
                 span,
                 "`any { .. }` chooses between steps, in an action; for booleans write `||`",
             ),
+            ExprKind::Any { .. } => err(span, ANY_IS_A_CHOICE),
             ExprKind::Random { .. } => err(
                 e.span,
                 "`random` is a terminal step of the model's next action, not a pure expression",
@@ -3971,14 +3998,11 @@ impl<'a> Lowerer<'a> {
             ExprKind::Random { name, set, outcome } => {
                 self.random_step(b, name, set, outcome, state)
             }
-            ExprKind::AnyOf(branches) => Ok(ir::Step::Any(
-                branches.iter().map(|br| self.step_branch(b, br, state)).collect::<R<_>>()?,
-            )),
-            ExprKind::Quant { quant: Quant::Any, binders, body } => {
+            ExprKind::Any { binders, body } => {
                 b.enter();
                 let result = (|| {
                     let Bound { binders, parts } = self.binders(b, binders)?;
-                    let then = self.step_block(b, body, state)?;
+                    let then = self.any_body(b, body, state)?;
                     let then = parts.into_iter().rev().fold(then, |then, (local, value)| {
                         ir::Step::Let { local, value, then: Box::new(then) }
                     });
@@ -3989,6 +4013,14 @@ impl<'a> Lowerer<'a> {
                 b.leave();
                 result
             }
+            ExprKind::Quant { quant: quant @ (Quant::All | Quant::Exists), .. } => err(
+                e.span,
+                format!(
+                    "`{}` is a Boolean quantifier, not a step; to take a step for each \
+                     binding write `any x: T {{ .. }}`",
+                    if *quant == Quant::All { "all" } else { "exists" }
+                ),
+            ),
             ExprKind::If { .. } => self.if_step(b, e, state),
             ExprKind::Match { scrutinee, arms } => {
                 let scrutinee = self.expr(b, scrutinee, None)?;
@@ -4022,6 +4054,18 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(ir::Step::Yield(self.expr(b, e, Some(state))?))
             }
+        }
+    }
+
+    /// What an `any` chooses between, for one binding of its binders: every arm's step, all
+    /// from the same state, or its block's step. Arms are a choice even when there is one, so
+    /// `any x: X { a(x), b(x) }` is the step tree of `any x: X { any { a(x), b(x) } }`.
+    fn any_body(&mut self, b: &mut Body, body: &ast::AnyBody, state: Ty) -> R<ir::Step> {
+        match body {
+            ast::AnyBody::Arms(arms) => Ok(ir::Step::Any(
+                arms.iter().map(|arm| self.step_branch(b, arm, state)).collect::<R<_>>()?,
+            )),
+            ast::AnyBody::Block(block) => self.step_block(b, block, state),
         }
     }
 
@@ -4834,7 +4878,7 @@ impl<'a> Lowerer<'a> {
                     _ => T::Implies(Box::new(l), Box::new(r)),
                 })
             }
-            ExprKind::Quant { quant: quant @ (Quant::All | Quant::Any), binders, body } => {
+            ExprKind::Quant { quant: quant @ (Quant::All | Quant::Exists), binders, body } => {
                 if !body.stmts.is_empty() {
                     return err(body.span, "a formula's quantifier has no `let`s");
                 }
@@ -4859,6 +4903,7 @@ impl<'a> Lowerer<'a> {
                 b.leave();
                 result
             }
+            ExprKind::Any { binders, .. } if !binders.is_empty() => err(e.span, ANY_IS_A_CHOICE),
             ExprKind::Block(block) if block.stmts.is_empty() => {
                 self.temporal_in(b, &block.tail, state, depth, around, changes)
             }
@@ -5314,10 +5359,9 @@ fn names_in_inner<'e>(e: &'e Expr, out: &mut HashSet<&'e str>) {
         | ExprKind::BitVec(_)
         | ExprKind::SelfValue
         | ExprKind::Hole => {}
-        ExprKind::Tuple(items)
-        | ExprKind::Set(items)
-        | ExprKind::Seq(items)
-        | ExprKind::AnyOf(items) => items.iter().for_each(walk),
+        ExprKind::Tuple(items) | ExprKind::Set(items) | ExprKind::Seq(items) => {
+            items.iter().for_each(walk)
+        }
         ExprKind::SetOf { value, binders, filter } => {
             walk(value);
             binders.iter().for_each(|bi| binder_names(bi, out));
@@ -5384,6 +5428,13 @@ fn names_in_inner<'e>(e: &'e Expr, out: &mut HashSet<&'e str>) {
         ExprKind::Quant { binders, body, .. } => {
             binders.iter().for_each(|bi| binder_names(bi, out));
             block_names(body, out);
+        }
+        ExprKind::Any { binders, body } => {
+            binders.iter().for_each(|bi| binder_names(bi, out));
+            match body {
+                ast::AnyBody::Arms(arms) => arms.iter().for_each(|arm| names_in(arm, out)),
+                ast::AnyBody::Block(block) => block_names(block, out),
+            }
         }
         ExprKind::Closure { body, .. } => walk(body),
     }

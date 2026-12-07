@@ -19,6 +19,9 @@ pub struct Args {
     spec: String,
     #[arg(long)]
     model: Option<String>,
+    /// Resolve every `use` from DIR instead of the entry's inferred source root.
+    #[arg(long, value_name = "DIR")]
+    root: Option<std::path::PathBuf>,
     /// Model coverage criteria; actions are always included. Conditions/values are unsupported.
     #[arg(long, value_enum, value_delimiter = ',', default_value = "guards,writes")]
     criteria: Vec<Criterion>,
@@ -392,7 +395,11 @@ fn search_inventory(
 }
 
 fn generate(args: &Args) -> Result<Generated, String> {
-    let (program, sources) = load_snapshot(&args.spec, args.model.as_deref())?;
+    let root = match args.root.as_deref() {
+        Some(root) => spock_syntax::SourceRoot::new(root),
+        None => spock_syntax::SourceRoot::infer_on_disk(&args.spec).map_err(|e| e.to_string())?,
+    };
+    let (program, sources) = load_snapshot(&args.spec, &root, args.model.as_deref())?;
     if program.probability_model()? {
         return Err("generate does not support random models; trace cannot replay them".into());
     }

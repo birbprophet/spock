@@ -1,10 +1,10 @@
 use crate::{
     Diagnostic, Span,
     ast::{
-        Arm, Binder, Block, Domain, Expr, ExprKind, File, FnItem, Given, Item, ModelEntry, Param,
-        Pattern, PatternKind, Payload, Stmt, TypeDef, TypeExpr, TypeExprKind, UnaryOp,
+        AnyBody, Arm, Binder, Block, Domain, Expr, ExprKind, File, FnItem, Given, Item, ModelEntry,
+        Param, Pattern, PatternKind, Payload, Stmt, TypeDef, TypeExpr, TypeExprKind, UnaryOp,
     },
-    lexer::{Punct, Tok, Token},
+    lexer::{Keyword, Punct, Tok, Token},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +46,17 @@ pub(super) struct TokenLayout {
 
 pub(super) struct Layout {
     pub tokens: Vec<TokenLayout>,
+    /// Choices that only wrap the arms of a bound `any`, as `any x: X { any { a, b } }`.
+    pub redundant_choices: Vec<RedundantChoice>,
+}
+
+/// The tokens of an inner `any { .. }` that is the whole body of a bound `any`, with two arms
+/// or more: removing them gives `any x: X { a, b }`, the same step tree (RFD0019).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RedundantChoice {
+    pub any: usize,
+    pub open: usize,
+    pub close: usize,
 }
 
 struct Open {
@@ -79,7 +90,7 @@ impl Layout {
         let n = tokens.len();
         let mut a = Annotator {
             tokens,
-            layout: Self { tokens: vec![TokenLayout::default(); n] },
+            layout: Self { tokens: vec![TokenLayout::default(); n], redundant_choices: Vec::new() },
             work: file.items.iter().map(Visit::Item).collect(),
         };
         a.delimiters()?;
@@ -235,6 +246,12 @@ impl<'a> Annotator<'a> {
     fn item(&mut self, item: &'a Item) -> Result<(), Diagnostic> {
         match item {
             Item::Use(u) => {
+                // A module path is one name: `lib/a`, never `lib / a`.
+                let glued: Vec<usize> =
+                    self.in_span(u.module.span).skip(1).map(|t| t.index).collect();
+                for i in glued {
+                    self.layout.tokens[i].glue_left = true;
+                }
                 if self.find_punct(u.span, Punct::LBrace).is_some() {
                     self.brace(u.span, Group::Block)?;
                 }
@@ -380,10 +397,7 @@ impl<'a> Annotator<'a> {
                 self.brace(e.span, Group::Tight)?;
                 self.work.extend(es.iter().map(Visit::Expr));
             }
-            ExprKind::AnyOf(es) => {
-                self.brace(e.span, Group::Spaced)?;
-                self.work.extend(es.iter().map(Visit::Expr));
-            }
+            ExprKind::Any { binders, body } => self.any(e.span, binders, body)?,
             ExprKind::Map(entries) => {
                 self.brace(e.span, Group::Tight)?;
                 for (k, v) in entries {
@@ -439,6 +453,47 @@ impl<'a> Annotator<'a> {
             ExprKind::Closure { params, body } => self.closure(e.span, params, body)?,
         }
         Ok(())
+    }
+
+    fn any(
+        &mut self,
+        span: Span,
+        binders: &'a [Binder],
+        body: &'a AnyBody,
+    ) -> Result<(), Diagnostic> {
+        self.binders(binders);
+        match body {
+            AnyBody::Arms(arms) => {
+                let after_binders = binders.last().map_or(span.lo, |b| b.span.hi);
+                self.brace(Span { lo: after_binders, hi: span.hi }, Group::Spaced)?;
+                self.work.extend(arms.iter().map(Visit::Expr));
+            }
+            AnyBody::Block(block) => {
+                if !binders.is_empty() && block.stmts.is_empty() {
+                    self.redundant_choice(&block.tail);
+                }
+                self.work.push(Visit::Block(block));
+            }
+        }
+        Ok(())
+    }
+
+    /// Records `tail` if it is an unparenthesized `any { a, b, .. }` without binders.
+    fn redundant_choice(&mut self, tail: &Expr) {
+        let ExprKind::Any { binders, body: AnyBody::Arms(arms) } = &tail.kind else { return };
+        if !binders.is_empty() || arms.len() < 2 {
+            return;
+        }
+        let Some(any) = self.index(tail.span.lo) else { return };
+        if self.tokens[any].tok != Tok::Keyword(Keyword::Any) {
+            return;
+        }
+        let open = any + 1;
+        if self.tokens.get(open).map(|t| &t.tok) != Some(&Tok::Punct(Punct::LBrace)) {
+            return;
+        }
+        let Some(Container { close, .. }) = self.layout.tokens[open].container else { return };
+        self.layout.redundant_choices.push(RedundantChoice { any, open, close });
     }
 
     fn set_comprehension(

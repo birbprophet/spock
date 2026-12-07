@@ -130,9 +130,13 @@ impl<'a> Stream<'a> {
         Cow::Borrowed(raw)
     }
 
-    fn signature(&self) -> Vec<Signature<'_>> {
+    /// The pieces, but for the tokens `removed`, which are sorted.
+    fn signature(&self, removed: &[usize]) -> Vec<Signature<'_>> {
         self.pieces
             .iter()
+            .filter(
+                |piece| !matches!(piece.kind, Kind::Token(i) if removed.binary_search(&i).is_ok()),
+            )
             .map(|&piece| match piece.kind {
                 Kind::Token(i) => {
                     Signature::Token { kind: &self.tokens[i].tok, text: self.text(piece) }
@@ -143,9 +147,17 @@ impl<'a> Stream<'a> {
             .collect()
     }
 
-    fn edges(&self) -> Vec<Edge> {
-        self.tokens
-            .windows(2)
+    /// The parser-sensitive pairs of tokens, but for the tokens `removed`, numbered as what
+    /// remains.
+    fn edges(&self, removed: &[usize]) -> Vec<Edge> {
+        let kept: Vec<&Token> = self
+            .tokens
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| removed.binary_search(i).is_err())
+            .map(|(_, token)| token)
+            .collect();
+        kept.windows(2)
             .enumerate()
             .filter_map(|(i, pair)| {
                 sensitive(&pair[0].tok, &pair[1].tok)
@@ -155,7 +167,21 @@ impl<'a> Stream<'a> {
     }
 
     pub fn same_source(&self, other: &Stream<'_>) -> bool {
-        self.signature() == other.signature() && self.edges() == other.edges()
+        self.same_source_without(&[], other)
+    }
+
+    /// Whether `other` is this source without the sorted tokens `removed`: the same comments and
+    /// the same other tokens, in the same order and with the same sensitive adjacency.
+    pub fn same_source_without(&self, removed: &[usize], other: &Stream<'_>) -> bool {
+        self.signature(removed) == other.signature(&[]) && self.edges(removed) == other.edges(&[])
+    }
+
+    /// Whether a comment is right before or right after `token`, with no token between.
+    pub fn comment_beside(&self, token: usize) -> bool {
+        let piece = self.token_pieces[token];
+        let is_comment =
+            |i: usize| self.pieces.get(i).is_some_and(|p| !matches!(p.kind, Kind::Token(_)));
+        (piece > 0 && is_comment(piece - 1)) || is_comment(piece + 1)
     }
 
     pub fn token(&self, piece: Piece) -> Option<usize> {

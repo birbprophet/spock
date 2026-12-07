@@ -11,6 +11,6 @@ pub mod lexer;
 mod parser;
 
 pub use diagnostic::{Diagnostic, Span, line_col};
-pub use files::{Disk, Files};
+pub use files::{Disk, FileIdentity, FileIdentityError, Files, SourceRoot, SourceRootError};
 pub use formatter::format;
 pub use parser::{parse, parse_changes, parse_expr, parse_path};

@@ -2,12 +2,13 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     process::ExitCode,
 };
 
 use spock_ir::{Action, Program, Temporal, Ty, Type, TypeDefKind, TypeId, positional};
 
-use crate::{SPEC_ERROR, load, source::Source};
+use crate::{SPEC_ERROR, load_with_root, source::Source};
 
 #[derive(clap::Args)]
 pub struct TypesArgs {
@@ -16,10 +17,14 @@ pub struct TypesArgs {
     /// The model to describe, which a file with one model needn't name.
     #[arg(long, value_name = "NAME")]
     model: Option<String>,
+    /// Resolve every `use` from DIR instead of the entry's inferred source root.
+    #[arg(long, value_name = "DIR")]
+    root: Option<PathBuf>,
 }
 
 pub fn run(args: TypesArgs) -> ExitCode {
-    let (_, program) = match load(&args.spec, args.model.as_deref()) {
+    let (_, program) = match load_with_root(&args.spec, args.model.as_deref(), args.root.as_deref())
+    {
         Ok(loaded) => loaded,
         Err(not) => {
             eprint!("{}", not.text);

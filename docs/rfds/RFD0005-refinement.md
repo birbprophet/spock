@@ -84,7 +84,10 @@ reason for `use` is that ports repeat what other specs define: `acp_nb.spock` re
 use consensus { type Value = Value; }
 ```
 
-`use consensus` reads `consensus.spock` from the same directory. Its items are named with
+The implemented module-path/root/cycle policy is specified by [RFD0020](RFD0020-rooted-modules.md).
+`use consensus` reads `consensus.spock` from the graph's fixed source root, not from each
+importer's directory. `use lib/consensus` reads `lib/consensus.spock` under that same root.
+Its items are named with
 the file's name: `consensus::State`, `consensus::State::next`, `consensus::quorums`. The
 braces give every type and constant that the used file leaves to a model, in terms of
 the using file's: `type Value = Value;`, `const N = N + 1;`. Nothing is given by its name
@@ -121,7 +124,7 @@ use consensus { type Value = Value; }
 impl State {
     // The values that a quorum voted for, in some ballot.
     fn chosen(self) -> Set<Value> {
-        { v for v: Value if any b: Ballot { self.chosen_at(b, v) } }
+        { v for v: Value if exists b: Ballot { self.chosen_at(b, v) } }
     }
 
     // Consensus's state, as Voting sees it.

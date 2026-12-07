@@ -1,5 +1,7 @@
-//! AST-directed layout over the original lexemes, never an AST-to-source rewrite.
+//! AST-directed layout over the original lexemes, never an AST-to-source rewrite, after one
+//! verified canonicalization: flattening a redundant choice in a bound `any` (RFD0019).
 
+mod canonical;
 mod layout;
 mod printer;
 mod trivia;
@@ -10,7 +12,8 @@ use trivia::Stream;
 
 /// Format one complete source file without resolving imports or checking models.
 ///
-/// Preserves token spelling, comments and parser-sensitive adjacency. Invalid syntax
+/// Preserves token spelling, comments and parser-sensitive adjacency, but for the tokens of
+/// a redundant choice, `any x: X { any { a, b } }` written `any x: X { a, b }`. Invalid syntax
 /// is rejected before formatting. The result has LF endings and a final newline when
 /// nonempty; formatting an empty or whitespace-only file returns an empty string.
 pub fn format(source: &str) -> Result<String, Diagnostic> {
@@ -20,6 +23,10 @@ pub fn format(source: &str) -> Result<String, Diagnostic> {
         return Ok(String::new());
     }
     let layout = layout::Layout::new(&file, &stream.tokens)?;
+    // Each round removes tokens and adds no choice to flatten, so the second round lays out.
+    if let Some(flat) = canonical::flatten_redundant_choices(&stream, &layout)? {
+        return format(&flat);
+    }
     let arena = Arena::new();
     let printer = printer::Printer::new(&arena, &stream, &layout);
     let mut result = String::new();

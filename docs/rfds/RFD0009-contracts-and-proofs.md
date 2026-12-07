@@ -345,6 +345,15 @@ nonlinear integer arithmetic, no `.len()` on unbounded sets, no recursive functi
 
 #### Exit codes for `spock prove`
 
+On main, [RFD0021](RFD0021-unified-suites-and-proof-progress.md) supersedes the default
+CLI policy with shared expectation-graded suites: 0/matched, 1/unexpected semantic answer,
+15/incomplete and 150/error. Multiple models/files use one worker budget. Full output
+shows live, model-scoped phases and actual obligation counts on stderr; quiet and JSON
+suppress progress. A CTI is not a reachable bug without independent reachability evidence.
+
+The table below is the actual-outcome interface, retained by `--ignore-expect` for debuggers
+and oracles; it is not permission to call unknown/unchecked or empty proof scope complete.
+
 | Code | Meaning |
 |---|---|
 | 0 | All obligations proved (`unsat`) |

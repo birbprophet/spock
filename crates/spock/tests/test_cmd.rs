@@ -58,6 +58,7 @@ model fixed {
 model bug_invariant {
     ..fixed;
     const FIX = false;
+    properties = [];
     expect = invariant(State::bounded);
 }
 
@@ -69,6 +70,7 @@ model bug_property {
 
 model bug_deadlock {
     ..fixed;
+    properties = [];
     deadlock = true;
     expect = deadlock;
 }
@@ -277,7 +279,7 @@ model unbounded_init_bug {
     assert!(run.stdout.contains("ok    tcommit.spock unbounded (proved "), "{}", run.stdout);
     assert!(
         run.stdout
-            .contains("ok    tcommit.spock unbounded_init_bug (invariant(State::init_false),"),
+            .contains("ok    tcommit.spock unbounded_init_bug (invariant(State::init_false))"),
         "{}",
         run.stdout
     );

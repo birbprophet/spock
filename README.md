@@ -89,9 +89,19 @@ cores, or run exactly on Apple and NVIDIA GPUs. An unchanged check answers from 
 `spock test` checks every model in CI against what it expects, including models that must
 fail. It runs from Cargo or npm, in Vitest, in the browser and in Cloudflare Workers.
 
-`spock check` and `spock test` recursively discover every model under `./spec` by default.
-`check` reports actual outcomes; `test` compares them with each model's `expect`.
-Pass a file to `check`, or files and directories to `test`, to choose a different scope.
+On main, `check`, `prove` and `test` share recursive discovery under `./spec`, explicit
+files/directories, `--model`, `--filter`, and one total `--workers` budget. All grade each
+model's `expect`; full output shows expected counterexamples too. Use `--quiet` for dots/E
+and unexpected details, or `--ignore-expect` for raw actual-outcome exits. Check/prove JSON
+stays actual-report JSONL with additive assessment fields; test keeps its aggregate format.
+Proof progress shows real phases and obligation counts on stderr, without inventing states
+or treating unknown/unchecked work as proved. Published 0.13.0 still has the older separate
+command behavior.
+
+Main also adds `Nat` (nonnegative, unbounded in SMT; CPU overflow is an error), Boolean
+`exists` distinct from nondeterministic `any`, and rooted `use lib/module` imports. Imports
+resolve from one containing `spec` root, otherwise the entry directory, or `--root DIR`;
+cycles and root escapes are rejected. These changes are not yet in published 0.13.0.
 
 On main, `spock fmt` formats every `.spock` file under `./spec`, including helper libraries.
 Use `spock fmt spec/ examples/foo.spock` for explicit paths, `spock fmt --check` in CI

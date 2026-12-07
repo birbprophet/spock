@@ -95,7 +95,60 @@ fn layouts_cover_the_grammar_without_rewriting_it() {
         stable(source);
     }
     let nested = stable("action f()->Int{any x:0..3{any{x,x+1}}}");
-    assert!(nested.contains("any x: 0..3 {\n        any { x, x + 1 }"), "{nested}");
+    assert!(nested.contains("any x: 0..3 { x, x + 1 }"), "{nested}");
+}
+
+#[test]
+fn a_redundant_choice_in_a_bound_any_is_flattened() {
+    let out = stable("action next(self)->State{any p:Proc{any{self.read(p),self.write(p)}}}");
+    assert!(out.contains("any p: Proc { self.read(p), self.write(p) }"), "{out}");
+    // Each redundant choice, at any depth, and a trailing comma and block arms keep.
+    let out = stable(
+        "action n(self)->S{any p:P{any{any q:Q{any{self.a(p,q),{require ok;self.b(q)},}},self.c(p)}}}",
+    );
+    let expected = "action n(self) -> S {
+    any p: P {
+        any q: Q {
+            self.a(p, q),
+            {
+                require ok;
+                self.b(q)
+            },
+        },
+        self.c(p)
+    }
+}
+";
+    assert_eq!(out, expected);
+    // A comment between arms stays between them.
+    let out = stable("action n(self)->S{any p:P{any{self.a(p), // then\n self.b(p)}}}");
+    assert!(out.contains("self.a(p), // then\n"), "{out}");
+    assert!(!out.contains("any {"), "{out}");
+}
+
+#[test]
+fn a_choice_that_is_not_redundant_or_has_a_comment_beside_it_stays() {
+    for source in [
+        // The outer body binds or guards first: the choice is its step, not its arms.
+        "action n(self)->S{any p:P{let q=p;any{self.a(q),self.b(q)}}}",
+        "action n(self)->S{any p:P{require ok;any{self.a(p),self.b(p)}}}",
+        // One arm is a choice of one step, a different step tree from the step itself.
+        "action n(self)->S{any p:P{any{self.a(p)}}}",
+        // Parentheses, an outer `any` without binders, and an inner one with binders.
+        "action n(self)->S{any p:P{(any{self.a(p),self.b(p)})}}",
+        "action n(self)->S{any{any{self.a(),self.b()},self.c()}}",
+        "action n(self)->S{any p:P{any q:Q{self.a(p,q),self.b(q)}}}",
+        // A comment beside a token the rewrite would remove.
+        "action n(self)->S{any p:P{// either\nany{self.a(p),self.b(p)}}}",
+        "action n(self)->S{any p:P{any /* either */ {self.a(p),self.b(p)}}}",
+        "action n(self)->S{any p:P{any{/* first */ self.a(p),self.b(p)}}}",
+        "action n(self)->S{any p:P{any{self.a(p),self.b(p) /* last */}}}",
+        "action n(self)->S{any p:P{any{self.a(p),self.b(p)} // done\n}}",
+    ] {
+        let out = stable(source);
+        let tokens = |s: &str| lex(s).unwrap().into_iter().map(|t| t.tok).collect::<Vec<_>>();
+        assert_eq!(tokens(&out), tokens(source), "{out}");
+    }
 }
 
 #[test]

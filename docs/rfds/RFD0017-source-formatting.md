@@ -26,8 +26,10 @@ spock fmt -                      # stdin to stdout, for editor integrations
 Formatting uses four spaces, LF endings, a final newline for nonempty files and a
 100-column target. Declarations and statement blocks are multiline; short sets,
 maps, records, argument lists and choices can remain compact. It preserves literal
-spelling, parentheses, optional commas, item order and comments. It does not sort
-declarations, rewrite predicates or normalize numeric values.
+spelling, parentheses, optional commas, item order and comments. The one explicit
+canonicalization in RFD0019 removes a redundant inner choice wrapper from a bound
+`any`, with strict scope and comment exclusions. It does not sort declarations,
+rewrite predicates or normalize numeric values.
 
 Missing/empty selections, invalid syntax and I/O errors exit 150. Check mode
 exits 0 when every selected file is formatted and 1 when any needs formatting.
@@ -57,8 +59,12 @@ adjacency of consecutive angle tokens and of a minus followed by a fixed-width
 literal: the parser distinguishes shifts from spaced angle tokens and
 `-128i8` from unary negation of `128i8`. Equal token kinds alone are insufficient.
 Re-lex and reparse the result and reject it before any write if these invariants
-do not hold. Tests additionally cover idempotence, grammar constructs and the
-repository's parseable ordinary corpus.
+do not hold. Before layout, RFD0019's narrowly checked canonicalizer may remove
+exactly the three tokens of a redundant inner choice wrapper. It verifies the
+remaining token/trivia stream and parser-sensitive adjacency and reparses; layout
+then preserves that canonicalized source by the same identity guard. Tests
+additionally cover idempotence, grammar constructs, semantic equivalence of the
+allowed rewrite and the repository's parseable ordinary corpus.
 
 ### File ownership and effects
 
@@ -84,11 +90,11 @@ The stdin interface is the reusable seam for later editor formatting providers.
 Do not install editor commands or alter user settings as part of this command.
 Do not run the formatter over the shared repository and commit unrelated whitespace.
 
-The proposed `any`/`exists` redesign is separate. Until the parser accepts
-`any x: X { a(x), b(x) }`, keep its existing nested-choice spelling. A future
-canonicalization may flatten a redundant choice wrapper only with explicit
-scope/comment rules and semantic tests; this formatter does not emit unsupported
-syntax or hoist guards and bindings.
+RFD0019 separates `any` steps from `exists` predicates and permits
+`any x: X { a(x), b(x) }`. Its canonicalization flattens only an unparenthesized,
+statement-free bound body's sole inner, unbound choice with at least two arms.
+Comments adjacent to a removed token prevent the rewrite. Guards and bindings
+are never hoisted; the nested spelling remains legal.
 
 The agreed check/prove suite UX (shared selectors, parallel work, expectations,
 traces by default and a quiet reporter) is also separate. Formatting operates on
@@ -108,7 +114,7 @@ files, not model verdicts, so it has no model selector or `expect` grading.
   lexer-validated gaps; it is not a second general language parser.
 - The width is a target, not a guarantee: long identifiers and preserved comment
   lines are not split. Configuration, range formatting, import sorting and language
-  rewrites are outside this initial slice.
+  rewrites beyond RFD0019's explicit choice canonicalization are outside this slice.
 
 ## Tests
 

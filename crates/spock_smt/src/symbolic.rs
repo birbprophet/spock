@@ -13,6 +13,7 @@ use spock_ir::{Program, Span, TypeDefKind};
 use crate::{
     decode::{DecodedState, decode_int, decode_state_with_card},
     encode::{Branch, Encoded, NamedPred, encode_for, smt_and, smt_or},
+    evidence::{CtiReachability, ObligationKind},
     progress::{Silent, TriageEvent, TriageObserver, TriageVerdict},
     prove::replace_ident,
     solver::{CheckSat, Session, Solver},
@@ -1263,18 +1264,6 @@ impl Default for TriageOptions {
     }
 }
 
-/// Result of checking whether a CTI's `pre` state is reachable from `init` within a bounded
-/// number of steps.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CtiReachability {
-    /// The CTI pre-state is genuinely reachable from `init` in `witness.len() - 1` steps:
-    /// this indicates a real protocol violation rather than a merely weak inductive invariant.
-    Reachable { witness: Vec<DecodedState> },
-    /// No valid behavior of length `<= depth` reaches the CTI pre-state: the pre-state may be
-    /// unreachable, suggesting `inductive` needs strengthening.
-    Unreachable { depth: usize },
-}
-
 /// Checks whether a CTI pre-state `pre` is reachable from `init` within `options.max_depth`
 /// steps of `program`, respecting all model `assumptions`, `constraints`, and `step_constraints`.
 ///
@@ -1396,7 +1385,6 @@ fn triage_failure(
     deadline: Instant,
     on_depth: &dyn Fn(usize),
 ) -> Option<CtiReachability> {
-    use crate::prove::ObligationKind;
     if Instant::now() >= deadline {
         return None;
     }

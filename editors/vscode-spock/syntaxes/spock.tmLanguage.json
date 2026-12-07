@@ -53,12 +53,23 @@
       }
     },
     {
+      "match": "\\b(use)\\s+([A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)*)\\b",
+      "captures": {
+        "1": {
+          "name": "keyword.declaration.spock"
+        },
+        "2": {
+          "name": "entity.name.namespace.spock"
+        }
+      }
+    },
+    {
       "name": "keyword.declaration.spock",
       "match": "\\b(?:action|const|fn|impl|model|spec|struct|type|use)\\b"
     },
     {
       "name": "keyword.control.spock",
-      "match": "\\b(?:all|any|as|choose|else|for|if|in|let|match|require)\\b"
+      "match": "\\b(?:all|any|as|choose|else|exists|for|if|in|let|match|require)\\b"
     },
     {
       "name": "variable.language.spock",
@@ -70,7 +81,7 @@
     },
     {
       "name": "support.type.spock",
-      "match": "\\b(?:Bool|Int|Set|Map|Seq|Option|Temporal|Fairness|Self|i8|i16|i32|i64|u8|u16|u32|u64)\\b"
+      "match": "\\b(?:Bool|Int|Nat|Set|Map|Seq|Option|Temporal|Fairness|Self|i8|i16|i32|i64|u8|u16|u32|u64)\\b"
     },
     {
       "name": "constant.other.constructor.spock",

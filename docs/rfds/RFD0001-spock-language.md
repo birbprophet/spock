@@ -108,9 +108,7 @@ impl State {
     }
 
     action next(self) -> State {
-        any p: Proc {
-            any { self.read(p), self.write(p) }
-        }
+        any p: Proc { self.read(p), self.write(p) }
     }
 
     fn no_lost_update(self) -> Bool {
@@ -129,9 +127,9 @@ model two_procs {
 ```console
 $ spock check lost_update.spock --model two_procs
 error: invariant State::no_lost_update is violated
-  --> lost_update.spock:39:8
+  --> lost_update.spock:37:8
    |
-39 |     fn no_lost_update(self) -> Bool {
+37 |     fn no_lost_update(self) -> Bool {
    |        ^^^^^^^^^^^^^^
 a shortest behavior to a state that violates it, 5 states:
   1  State::init
@@ -167,8 +165,10 @@ What to notice:
   action has no successor. `Self { ..self, f: e }` is `self` with the field `f`
   replaced; everything else stays. `self.pc.update(p, Write)` is the map `pc` with `p`'s
   value replaced.
-- **`any`** is nondeterminism. `any p: Proc { .. }` takes a step for each process, and
-  `any { a, b }` takes either step. The successors are all of theirs.
+- **`any`** is nondeterminism. `any { a, b }` takes either step, and
+  `any p: Proc { self.read(p), self.write(p) }` takes either step for each process, all from
+  the same state. The successors are all of theirs. `any` only chooses steps; the Boolean
+  "there is" is `exists p: Proc { .. }`.
 - **An invariant** is a function from the state to `Bool`.
 - **A model** picks the constants, the abstract types, the actions and the properties.
 
@@ -264,7 +264,7 @@ Expressions are Rust's, plus sets, maps and quantifiers:
 | `m[k]`, `m.keys()` | lookup, keys | `m[k]`, `DOMAIN m` |
 | `m.update(k, v)`, `m.remove(k)` | `m` with `k`'s value `v`, `m` without `k` | `(k :> v) @@ m`, `[x \in DOMAIN m \ {k} \|-> m[x]]` |
 | `[a, b]`, `s ++ t`, `s.push(x)` | sequences | `<<a, b>>`, `\o`, `Append` |
-| `all x in s { p }`, `any x: T { p }` | quantifiers | `\A`, `\E` |
+| `all x in s { p }`, `exists x: T { p }` | quantifiers | `\A`, `\E` |
 | `choose x in s { p }` | the least `x` with `p` | `CHOOSE` |
 | `s.len()`, `s.subsets()`, `maps(s, t)` | size, powerset, all maps | `Cardinality`, `SUBSET`, `[s -> t]` |
 | `if c { a } else { b }`, `match e { .. }` | conditionals | `IF`, `CASE` |
@@ -307,7 +307,9 @@ action receive(self) -> State {
 - `let t = self.other(..);` with `other` an action branches once for each of its
   successors.
 - A step is a state expression, an action call, `any`, `if c { .. } else { .. }` or
-  `match`, whose branches are again statements and a step.
+  `match`, whose branches are again statements and a step. `any binders { a, b }` is
+  `any binders { any { a, b } }`: every arm, for every binding, from the same state, with
+  nothing of one arm guarding or binding for another.
 - An `action` without `self` is an initial-state action, like `init`.
 
 ### Properties and fairness
@@ -448,8 +450,8 @@ keeps its own exit codes.
 - Whitespace and comments (`// ..` and `/* .. */`, which nest) separate tokens. Newlines
   mean nothing.
 - Identifiers are `[A-Za-z_][A-Za-z0-9_]*`. Keywords can't be identifiers: `action all
-  any as choose const else false fn for if impl in let match model require self Self spec
-  struct true type use`.
+  any as choose const else exists false fn for if impl in let match model require self
+  Self spec struct true type use`.
 - Integers are decimal, with optional `_` separators.
 - Punctuation: `{ } ( ) [ ] < > , ; : :: . .. ..= -> => ==> == != <= >= = ! && || | & + ++
   - * / % _`.
@@ -481,7 +483,7 @@ step_block  = "{" { statement } step "}" ;
 statement   = "require" expr ";" | "require" "let" pattern "=" expr ";"
             | "let" pattern "=" expr ";" ;
 step        = expr                                (* a state, or an action call *)
-            | "any" "{" step_or_block { "," step_or_block } [ "," ] "}"
+            | "any" [ binders ] "{" step_or_block { "," step_or_block } [ "," ] "}"
             | "any" binders step_block
             | "if" expr step_block "else" ( step_block | if_step )
             | "match" expr "{" { pattern "=>" step_or_block "," } "}" ;
@@ -512,9 +514,10 @@ Expressions, from loosest to tightest:
 Primary expressions: literals, paths (`x`, `N`, `Read`, `Pc::Read`, `State::init`),
 `self`, `( e )`, tuples, set, map and sequence literals and comprehensions, struct
 literals `S { f: e, .. }` and `S { ..base, f: e, .. }`, constructor calls `Some(e)` and
-`Prepared { rm }`, blocks, `if`, `match`, `all`/`any`/`choose` with binders and a block,
-and closures `|s: State| e`. As in Rust, a struct literal can't be an `if` or `match`
-scrutinee, or a binder's domain, without parentheses.
+`Prepared { rm }`, blocks, `if`, `match`, `all`/`exists`/`choose` with binders and a block,
+`any` with arms or with binders and a block, and closures `|s: State| e`. As in Rust, a
+struct literal can't be an `if` or `match` scrutinee, or a binder's domain, without
+parentheses.
 
 ### Names
 
@@ -604,7 +607,7 @@ are formulas of the constants alone, as TLA+'s `ASSUME`s are. So:
 
 `a && b`, `a || b` and `a ==> b` evaluate `b` only when `a` doesn't decide them, as TLC
 does, so `i < s.len() && s[i] == x` never indexes out of range. A binder over a type
-(`any x: T`) ranges over all its values, which for `Map<K, V>` are the maps with any set of
+(`exists x: T`) ranges over all its values, which for `Map<K, V>` are the maps with any set of
 keys; `maps(s, t)` are those with exactly the keys `s`, TLA+'s `[S -> T]`.
 
 Updates, slices and ranges at their edges:
@@ -724,8 +727,9 @@ decision, 2026-11-29).
    known, so this RFD doesn't require them. Should they be required anyway?
 2. **Strings.** Spock has no `String`, because variants and atoms replace every use the
    corpus has. Should it have one?
-3. **Several files.** `use other;` for modules in other files, and instances of a module
-   with other constants. This RFD covers one file; RFD0005 proposes `use`, with refinement.
+3. **Several files (resolved on main).** [RFD0020](RFD0020-rooted-modules.md) specifies
+   rooted, acyclic `use lib/other` module paths, aliases and instantiation givens.
+   RFD0005 separately proposes refinement.
 4. **Division.** `/` and `%` round toward zero, as in Rust. TLA+'s `\div` and `%` round
    down. Spock has no `div_euclid` or `rem_euclid` yet, so ports keep the dividend
    nonnegative where it matters: `(p + N - 1) % N` for TLA+'s `(p - 1) % N`. Where they
@@ -734,7 +738,7 @@ decision, 2026-11-29).
 5. **Sums.** Spock has no sum or fold, so ports sum with recursive functions: `ewd998.spock`
    sums a range of nodes, and `huang.spock` a set of processes, taking one with `choose`.
    A sum can't go through a set comprehension, which would drop equal values. Add
-   `sum x in s { e }`, a binder like `all` and `any`?
+   `sum x in s { e }`, a binder like `all` and `exists`?
 
 ### Out of scope
 

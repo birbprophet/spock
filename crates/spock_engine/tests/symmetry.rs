@@ -230,7 +230,7 @@ fn a_false_assumption_comes_before_what_the_symmetry_refuses() {
     let body = format!(
         "const LEADER: Proc = choose p: Proc {{ true }};
         fn everyone_leads() -> Bool {{ all p: Proc {{ p == LEADER }} }}
-        fn someone_leads() -> Bool {{ any p: Proc {{ p == LEADER }} }}
+        fn someone_leads() -> Bool {{ exists p: Proc {{ p == LEADER }} }}
         {}
         fn someone_enters() -> Temporal {{ eventually(|s: State| !s.nobody_critical()) }}
     }}",

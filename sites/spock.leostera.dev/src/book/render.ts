@@ -107,9 +107,9 @@ function renderBlock(block: Block): string {
   }
   if (block.kind === 'example') {
     const path = esc(block.filename);
-    const commands = block.checks.map(({ model }) => `spock check ${block.filename} --model ${model}`);
+    const commands = block.checks.map(({ model }) => `spock check ${block.filename} --model ${model} --ignore-expect`);
     return `<section class="interlude">
-  <p>With a Spock binary built from main (not v0.12), run these checks from the repository root against <a href="https://github.com/leostera/spock/blob/main/${path}"><code>${path}</code></a>:</p>
+  <p>With a Spock binary built from main (not published 0.13.0), use raw actual-outcome reports for these teaching checks, rather than grading the model's regression expectation. Run from the repository root against <a href="https://github.com/leostera/spock/blob/main/${path}"><code>${path}</code></a>:</p>
   ${codeBlock({ look: 'terminal', text: commands.join('\n') })}
 </section>`;
   }

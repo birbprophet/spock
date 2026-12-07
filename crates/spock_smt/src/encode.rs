@@ -6850,7 +6850,7 @@ struct State { r: Set<(Node, Node)> }
 impl State {
     action init() -> State { State { r: {} } }
     action next(self) -> State { self }
-    fn every_has_peer(self) -> Bool { all a: Node { any b: Node { (a, b) in self.r } } }
+    fn every_has_peer(self) -> Bool { all a: Node { exists b: Node { (a, b) in self.r } } }
 }
 model every { init = State::init; next = State::next; deadlock = false; invariants = [State::every_has_peer]; }
 "#;

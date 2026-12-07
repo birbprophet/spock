@@ -45,7 +45,7 @@ impl State {
 
     fn no_job_lost(self) -> Bool {
         all j: Job {
-            j in self.todo || j in self.done || any w: Worker { self.doing[w] == Some(j) }
+            j in self.todo || j in self.done || exists w: Worker { self.doing[w] == Some(j) }
         }
     }
 }
@@ -139,7 +139,7 @@ export const ch4: Chapter = {
   number: 4,
   slug: '4-pockets-and-pitfalls',
   title: 'Questions With No Answer',
-  subtitle: 'Set, all, any, Option, Map, one_of, choose, and well-definedness (wd)',
+  subtitle: 'Set, all, exists, Option, Map, one_of, choose, and well-definedness (wd)',
   summary:
     'Meet finite sets, quantifiers, Option, maps, map sizes, one_of vs choose, and why Typed TLA treats division by zero, missing map keys, and empty choose as loud well-definedness errors.',
   blocks: [
@@ -249,17 +249,17 @@ export const ch4: Chapter = {
       kind: 'qa',
       id: 'f15',
       q: ['How would we ask whether there is a card numbered greater than one?'],
-      a: ['Use `any` in a Boolean expression. It asks whether at least one element makes the test true.'],
+      a: ['Use `exists`. It asks whether at least one element makes the test true.'],
       aCode: {
         look: 'editor',
-        text: `any j in {0, 1, 2} { j > 1 }`,
+        text: `exists j in {0, 1, 2} { j > 1 }`,
       },
     },
     {
       kind: 'qa',
       id: 'f16',
-      q: ['Does that Boolean `any` hand the worker a card?'],
-      a: ['No, it returns a `Bool` and leaves the pile alone. The `any` in an action describes possible steps instead.'],
+      q: ['Does `exists` hand the worker a card?'],
+      a: ['No, it returns a `Bool` and leaves the pile alone. `any` in an action describes possible steps instead.'],
     },
     {
       kind: 'qa',

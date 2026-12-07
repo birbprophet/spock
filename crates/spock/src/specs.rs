@@ -1,4 +1,4 @@
-//! Recursive source discovery shared by `check`, `test` and `fmt`.
+//! Recursive source discovery shared by the suite commands (`check`, `prove`, `test`) and `fmt`.
 
 use std::{
     fs,
@@ -6,10 +6,13 @@ use std::{
 };
 
 /// The project-local model suite; explicit paths never use this default.
-const DEFAULT_DIR: &str = "spec";
+pub(crate) const DEFAULT_DIR: &str = "spec";
 
+/// A `.spock` file a command selected, once, however many selected paths reach it.
 pub(crate) struct SpecFile {
     path: PathBuf,
+    /// Named on the command line rather than found by walking a directory: a library-only
+    /// explicit file is an error, a discovered one is skipped.
     explicit: bool,
 }
 
@@ -17,46 +20,72 @@ impl SpecFile {
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
-}
 
-pub(crate) enum Task {
-    FileError {
-        spec: String,
-        message: String,
-        detail: String,
-        location: Option<spock_report::json::Location>,
-    },
-    Model {
-        spec: String,
-        source: String,
-        model: String,
-    },
+    pub(crate) fn explicit(&self) -> bool {
+        self.explicit
+    }
 }
 
 pub(crate) fn default_files() -> Result<Vec<SpecFile>, String> {
-    directory_files(Path::new(DEFAULT_DIR))
+    let mut found = Found::default();
+    found.directory(Path::new(DEFAULT_DIR))?;
+    Ok(found.files)
 }
 
-fn directory_files(root: &Path) -> Result<Vec<SpecFile>, String> {
-    let mut paths = Vec::new();
-    walk_dir(root, &mut paths)?;
-    paths.sort();
-    Ok(paths.into_iter().map(|path| SpecFile { path, explicit: false }).collect())
-}
-
+/// The files under `roots`, in the order given, each directory's files sorted by path. A file
+/// reached twice (a file inside a selected directory, or the same file under two spellings)
+/// keeps its first place and is explicit if any selection named it.
 pub(crate) fn discover_files(roots: &[PathBuf]) -> Result<Vec<SpecFile>, String> {
-    let mut found = Vec::new();
+    let mut found = Found::default();
     for root in roots {
         if !root.exists() {
+            if root.extension().and_then(|extension| extension.to_str()) == Some("spock") {
+                // A missing named source is a file case, not a reason to abandon other
+                // selected models. The suite reports its read error; fmt reports it too.
+                found.add(root.clone(), true);
+                continue;
+            }
             return Err(format!("{}: no such file or directory", root.display()));
         }
         if root.is_file() {
-            found.push(SpecFile { path: root.clone(), explicit: true });
+            found.add(root.clone(), true);
         } else if root.is_dir() {
-            found.extend(directory_files(root)?);
+            found.directory(root)?;
         }
     }
-    Ok(found)
+    Ok(found.files)
+}
+
+/// Files found so far, without duplicates.
+#[derive(Default)]
+struct Found {
+    files: Vec<SpecFile>,
+    /// The identity of each file in `files`, at the same index.
+    identities: Vec<PathBuf>,
+}
+
+impl Found {
+    fn directory(&mut self, root: &Path) -> Result<(), String> {
+        let mut paths = Vec::new();
+        walk_dir(root, &mut paths)?;
+        paths.sort();
+        for path in paths {
+            self.add(path, false);
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, path: PathBuf, explicit: bool) {
+        // A broken symlink has no canonical path; it is still one file, named as given.
+        let identity = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        match self.identities.iter().position(|seen| *seen == identity) {
+            Some(index) => self.files[index].explicit |= explicit,
+            None => {
+                self.identities.push(identity);
+                self.files.push(SpecFile { path, explicit });
+            }
+        }
+    }
 }
 
 fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -83,56 +112,8 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn collect_tasks(files: &[SpecFile], filter: Option<&str>, color: bool) -> Vec<Task> {
-    let mut tasks = Vec::new();
-    for file in files {
-        let spec = display_path(&file.path);
-        let source = match fs::read_to_string(&file.path) {
-            Ok(s) => s,
-            Err(err) => {
-                tasks.push(Task::FileError {
-                    spec: spec.clone(),
-                    message: err.to_string(),
-                    detail: format!("{spec}: {err}\n"),
-                    location: None,
-                });
-                continue;
-            }
-        };
-        let parsed = match spock_syntax::parse(&source) {
-            Ok(f) => f,
-            Err(diag) => {
-                let detail =
-                    spock_report::diagnostics(std::slice::from_ref(&diag), &spec, &source, color);
-                let location = Some(spock_report::json::Location::at(&spec, &source, diag.span.lo));
-                tasks.push(Task::FileError { spec, message: diag.message, detail, location });
-                continue;
-            }
-        };
-        let models = spock_types::models(&parsed);
-        if models.is_empty() {
-            if file.explicit {
-                tasks.push(Task::FileError {
-                    spec: spec.clone(),
-                    message: "this file has no model".into(),
-                    detail: format!("{spec}: this file has no model\n"),
-                    location: None,
-                });
-            }
-            continue;
-        }
-        for model in models {
-            let label = format!("{spec} {model}");
-            if filter.is_some_and(|f| !label.contains(f)) {
-                continue;
-            }
-            tasks.push(Task::Model { spec: spec.clone(), source: source.clone(), model });
-        }
-    }
-    tasks
-}
-
-fn display_path(path: &Path) -> String {
+/// A path as the reports write it: as given, without a leading `./`.
+pub(crate) fn display_path(path: &Path) -> String {
     let s = path.to_string_lossy();
     s.strip_prefix("./").unwrap_or(&s).to_owned()
 }

@@ -19,6 +19,7 @@ use crate::{
     cache::VcCache,
     decode::{DecodedState, decode_state_with_card},
     encode::{Branch, Encoded, NamedPred, Skolem, encode_for},
+    evidence::ObligationKind,
     progress::{
         ObligationId, ObligationOutcome, ObligationPlan, ObligationScope, ProofSource,
         ProveObserver, ProvePhase, ProveProgress, Silent,
@@ -57,22 +58,6 @@ impl Default for ProveOptions {
             cache_dir: None,
         }
     }
-}
-
-/// Kind of proof obligation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ObligationKind {
-    Vacuity,
-    InitType,
-    InitInductive,
-    InitProperty,
-    StepType,
-    StepInductive,
-    SafetyInvariant,
-    StepProperty,
-    /// Evaluation well-definedness (division by zero, missing map key, out-of-bounds sequence,
-    /// empty `min`/`max`/`head`/`tail`, or unsatisfiable `choose` witness).
-    WellDefined,
 }
 
 /// A concrete counterexample to induction (or to initiation / safety implication).
