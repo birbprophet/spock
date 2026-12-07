@@ -1023,9 +1023,11 @@ fn count_stored_value_bounds(
 }
 
 fn count_state_bounds(program: &Program, bounds: &mut FxHashMap<TypeId, usize>) -> bool {
-    let state_ty =
-        Ty(program.tys.iter().position(|t| *t == Type::Def(program.state)).unwrap() as u32);
-    add_ty_bounds(program, state_ty, bounds)
+    // A program whose state type isn't interned has no states to bound.
+    let Some(state_ty) = program.tys.iter().position(|t| *t == Type::Def(program.state)) else {
+        return false;
+    };
+    add_ty_bounds(program, Ty(state_ty as u32), bounds)
 }
 
 fn count_branch_bounds(

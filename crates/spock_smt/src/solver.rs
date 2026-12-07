@@ -621,17 +621,7 @@ impl Session {
                 exprs.len()
             ));
         }
-        let mut out = Vec::with_capacity(pairs.len());
-        for pair in pairs {
-            let Sexp::List(mut items) = pair else {
-                return Err(format!("expected (expr val) pair in get-value, got {pair:?}"));
-            };
-            if items.len() != 2 {
-                return Err(format!("expected 2-element pair in get-value, got {items:?}"));
-            }
-            out.push(items.pop().unwrap());
-        }
-        Ok(out)
+        pairs.into_iter().map(pair_value).collect()
     }
 
     pub fn transcript(&self) -> Option<&str> {
@@ -714,6 +704,15 @@ impl Session {
     }
 }
 
+fn pair_value(pair: Sexp) -> Result<Sexp, String> {
+    let Sexp::List(items) = pair else {
+        return Err(format!("expected (expr val) pair in get-value, got {pair:?}"));
+    };
+    let [_, value] = <[Sexp; 2]>::try_from(items)
+        .map_err(|items| format!("expected 2-element pair in get-value, got {items:?}"))?;
+    Ok(value)
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.stdin.write_all(b"(exit)\n");
@@ -725,6 +724,16 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn get_value_pairs_require_exactly_an_expression_and_a_value() {
+        let parse = |text| sexp::parse_one(text).unwrap().0;
+        assert_eq!(pair_value(parse("(x 42)")), Ok(parse("42")));
+        assert_eq!(pair_value(parse("(x (mk_State 1 true))")), Ok(parse("(mk_State 1 true)")));
+        for malformed in ["x", "()", "(x)", "(x 42 extra)"] {
+            assert!(pair_value(parse(malformed)).is_err(), "{malformed}");
+        }
+    }
 
     #[test]
     fn watchdog_recovers_session_after_hard_timeout() {

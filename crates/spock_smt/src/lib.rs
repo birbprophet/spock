@@ -15,6 +15,7 @@ mod epr;
 mod prove;
 mod sexp;
 mod solver;
+mod source;
 mod stack;
 mod symbolic;
 

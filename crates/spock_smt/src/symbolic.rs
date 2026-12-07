@@ -4,10 +4,8 @@
 //! (or cvc5), checking types, invariants, initial properties, and step properties at every
 //! depth `0..=depth` so any violation found is guaranteed to be a shortest counterexample.
 
-use std::{
-    fmt::Write as _,
-    time::{Duration, Instant},
-};
+use crate::source::Source;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use spock_ir::{Program, Span, TypeDefKind};
@@ -120,7 +118,7 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
             smt: session.transcript().map(str::to_owned),
         };
 
-    let mut base_script = enc.preamble.clone();
+    let mut base_script = Source::from(enc.preamble.clone());
 
     // Verify every bound constant evaluates cleanly and stays inside its declared type before
     // checking assumptions or steps (exit 150 on failure, matching `spock_engine`).
@@ -153,7 +151,7 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
     // - For concrete bound models, check validity by refuting `(not A)`.
     if enc.has_abstract_model() {
         for (name, smt) in &enc.assumptions {
-            writeln!(base_script, "(assert {smt})").unwrap();
+            writeln!(base_script, "(assert {smt})");
             match run_query(&enc, options.solver, &mut session, &base_script, "", false) {
                 Ok((CheckSat::Sat, _)) => {}
                 Ok((CheckSat::Unsat, _)) => {
@@ -186,7 +184,7 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
                 false,
             ) {
                 Ok((CheckSat::Unsat, _)) => {
-                    writeln!(base_script, "(assert {smt})").unwrap();
+                    writeln!(base_script, "(assert {smt})");
                 }
                 Ok((CheckSat::Sat, _)) => {
                     return finish(
@@ -214,8 +212,7 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
         return finish(options.depth, SymbolicOutcome::Ok, &session);
     }
 
-    let state_ty =
-        enc.program.tys.iter().position(|t| *t == spock_ir::Type::Def(enc.program.state)).unwrap();
+    let state_ty = enc.state_ty.index();
 
     // Unroll step 0 (`s_0` from `init`).
     let (init_step_skolems, init_choose_defs) =
@@ -514,7 +511,7 @@ fn run_query(
     Ok((sat, None))
 }
 
-fn append_state_constraints(enc: &Encoded<'_>, script: &mut String, d: usize) {
+fn append_state_constraints(enc: &Encoded<'_>, script: &mut Source, d: usize) {
     if enc.constraints.is_empty() {
         return;
     }
@@ -531,9 +528,9 @@ fn append_state_constraints(enc: &Encoded<'_>, script: &mut String, d: usize) {
             for sk in &c.skolems {
                 a = replace_ident(&a, &sk.name, &format!("{}_c{d}_{ci}", sk.name));
             }
-            writeln!(script, "(assert {a})").unwrap();
+            writeln!(script, "(assert {a})");
         }
-        writeln!(script, "(assert {smt})").unwrap();
+        writeln!(script, "(assert {smt})");
     }
 }
 
@@ -550,7 +547,7 @@ fn check_constraints_eval_checks(
         if c.eval_checks.is_empty() && c.choose_defined.is_empty() {
             continue;
         }
-        let mut prefix = String::new();
+        let mut prefix = Source::default();
         for sk in &c.skolems {
             let sk_d = format!("{}_ce{d}_{ci}", sk.name);
             sk.declare_as(&sk_d, &mut prefix);
@@ -560,7 +557,7 @@ fn check_constraints_eval_checks(
             for sk in &c.skolems {
                 a = replace_ident(&a, &sk.name, &format!("{}_ce{d}_{ci}", sk.name));
             }
-            writeln!(prefix, "(assert {a})").unwrap();
+            writeln!(prefix, "(assert {a})");
         }
         let pred_span = enc.program.fns.iter().find(|f| f.name == c.name).map(|f| f.span);
         if !c.choose_defined.is_empty() {
@@ -642,7 +639,7 @@ fn check_constraints_eval_checks(
             if sc.eval_checks.is_empty() && sc.choose_defined.is_empty() {
                 continue;
             }
-            let mut prefix = String::new();
+            let mut prefix = Source::default();
             for sk in &sc.skolems {
                 let sk_d = format!("{}_sce{d}_{ci}", sk.name);
                 sk.declare_as(&sk_d, &mut prefix);
@@ -653,7 +650,7 @@ fn check_constraints_eval_checks(
                 for sk in &sc.skolems {
                     a = replace_ident(&a, &sk.name, &format!("{}_sce{d}_{ci}", sk.name));
                 }
-                writeln!(prefix, "(assert {a})").unwrap();
+                writeln!(prefix, "(assert {a})");
             }
             let pred_span = enc.program.fns.iter().find(|f| f.name == sc.name).map(|f| f.span);
             if !sc.choose_defined.is_empty() {
@@ -736,7 +733,7 @@ fn check_constraints_eval_checks(
     Ok(None)
 }
 
-fn append_step_constraints(enc: &Encoded<'_>, script: &mut String, d: usize) {
+fn append_step_constraints(enc: &Encoded<'_>, script: &mut Source, d: usize) {
     if enc.step_constraints.is_empty() {
         return;
     }
@@ -756,9 +753,9 @@ fn append_step_constraints(enc: &Encoded<'_>, script: &mut String, d: usize) {
             for sk in &sc.skolems {
                 a = replace_ident(&a, &sk.name, &format!("{}_sc{d}_{ci}", sk.name));
             }
-            writeln!(script, "(assert {a})").unwrap();
+            writeln!(script, "(assert {a})");
         }
-        writeln!(script, "(assert {smt})").unwrap();
+        writeln!(script, "(assert {smt})");
     }
 }
 
@@ -767,13 +764,13 @@ fn append_step_constraints(enc: &Encoded<'_>, script: &mut String, d: usize) {
 /// `choose` witness-existence obligations guarded by `(= act_{d} bi)`.
 fn append_step(
     enc: &Encoded<'_>,
-    script: &mut String,
+    script: &mut Source,
     branches: &[Branch],
     prev_state: Option<&str>,
     d: usize,
 ) -> (StepBranchArgs, Vec<String>) {
-    writeln!(script, "(declare-const s_{d} {})", enc.state_sort).unwrap();
-    writeln!(script, "(declare-const act_{d} Int)").unwrap();
+    writeln!(script, "(declare-const s_{d} {})", enc.state_sort);
+    writeln!(script, "(declare-const act_{d} Int)");
     let mut disj = Vec::with_capacity(branches.len());
     let mut per_branch_args = Vec::with_capacity(branches.len());
     let mut choose_defs = Vec::new();
@@ -817,7 +814,7 @@ fn append_step(
         per_branch_args.push(renamed_args);
     }
 
-    writeln!(script, "(assert {})", smt_or(&disj)).unwrap();
+    writeln!(script, "(assert {})", smt_or(&disj));
     (per_branch_args, choose_defs)
 }
 
@@ -867,7 +864,7 @@ fn check_branches_eval_checks(
         if b.eval_checks.is_empty() {
             continue;
         }
-        let mut prefix = String::new();
+        let mut prefix = Source::default();
         let mut renames: Vec<(String, String)> = Vec::with_capacity(b.skolems.len());
         for sk in &b.skolems {
             let new_name = format!("{}_ev{d}_{bi}", sk.name);
@@ -884,7 +881,7 @@ fn check_branches_eval_checks(
             s
         };
         for ax in &b.axioms {
-            writeln!(prefix, "(assert {})", rename_all(ax.clone())).unwrap();
+            writeln!(prefix, "(assert {})", rename_all(ax.clone()));
         }
         for ev in &b.eval_checks {
             if let Some(simple) = &ev.simple_smt {
@@ -996,7 +993,7 @@ fn check_depth(
     if d >= 1 {
         let s_prev = format!("s_{}", d - 1);
         for sp in &enc.step_properties {
-            let mut cmd = String::new();
+            let mut cmd = Source::default();
             let mut smt = replace_ident(&sp.smt, "s_cur", &s_prev);
             smt = replace_ident(&smt, "s_next", &s_d);
             for sk in &sp.skolems {
@@ -1010,9 +1007,9 @@ fn check_depth(
                 for sk in &sp.skolems {
                     a = replace_ident(&a, &sk.name, &format!("{}_sp{d}", sk.name));
                 }
-                writeln!(cmd, "(assert {a})").unwrap();
+                writeln!(cmd, "(assert {a})");
             }
-            writeln!(cmd, "(assert (not (= {s_prev} {s_d})))").unwrap();
+            writeln!(cmd, "(assert (not (= {s_prev} {s_d})))");
             if !sp.choose_defined.is_empty() {
                 let mut ch_terms = Vec::with_capacity(sp.choose_defined.len());
                 for ch in &sp.choose_defined {
@@ -1090,7 +1087,7 @@ fn check_depth(
                     }
                 }
             }
-            writeln!(cmd, "(assert (not {smt}))").unwrap();
+            writeln!(cmd, "(assert (not {smt}))");
             match run_query(enc, solver, session, base_script, &cmd, true)? {
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
@@ -1123,7 +1120,7 @@ fn check_state_pred(
     as_property: bool,
 ) -> Result<Option<SymbolicOutcome>, String> {
     let s_d = format!("s_{d}");
-    let mut prefix = String::new();
+    let mut prefix = Source::default();
     let mut smt = replace_ident(&pred.smt, "s_cur", &s_d);
     for sk in &pred.skolems {
         let sk_d = format!("{}_p{d}", sk.name);
@@ -1135,7 +1132,7 @@ fn check_state_pred(
         for sk in &pred.skolems {
             a = replace_ident(&a, &sk.name, &format!("{}_p{d}", sk.name));
         }
-        writeln!(prefix, "(assert {a})").unwrap();
+        writeln!(prefix, "(assert {a})");
     }
     let pred_kind = if as_property { "property" } else { "invariant" };
     let pred_span = enc.program.fns.iter().find(|f| f.name == pred.name).map(|f| f.span);
@@ -1500,12 +1497,12 @@ fn triage_single_cti(
         None => None,
     };
 
-    let mut base_script = match abstract_card {
+    let mut base_script = Source::from(match abstract_card {
         Some(card) => enc.instantiate_abstract(&enc.preamble, card),
         None => enc.preamble.clone(),
-    };
+    });
     for (_, smt) in &enc.assumptions {
-        writeln!(base_script, "(assert {smt})").unwrap();
+        writeln!(base_script, "(assert {smt})");
     }
 
     let state_ty_idx =
@@ -1513,7 +1510,7 @@ fn triage_single_cti(
 
     let (init_skolems, _) = append_step(enc, &mut base_script, &enc.init_branches, None, 0);
     if enc.state_typeok {
-        writeln!(base_script, "(assert (typeok_{state_ty_idx} s_0))").unwrap();
+        writeln!(base_script, "(assert (typeok_{state_ty_idx} s_0))");
     }
     let mut step_branch_args: Vec<StepBranchArgs> = vec![init_skolems];
 
@@ -1544,17 +1541,17 @@ fn triage_single_cti(
             let (skolems, _) =
                 append_step(enc, &mut base_script, &enc.next_branches, Some(&prev), d);
             if enc.state_typeok {
-                writeln!(base_script, "(assert (typeok_{state_ty_idx} s_{d}))").unwrap();
+                writeln!(base_script, "(assert (typeok_{state_ty_idx} s_{d}))");
             }
             step_branch_args.push(skolems);
         }
 
-        let mut query_tail = String::new();
+        let mut query_tail = Source::default();
         let mut pre_eqs = Vec::with_capacity(pre_field_smts.len());
         for (fi, val_smt) in pre_field_smts.iter().enumerate() {
             pre_eqs.push(format!("(= (T_{}_f{fi} s_{d}) {val_smt})", program.state.0));
         }
-        writeln!(query_tail, "(assert {})", smt_and(&pre_eqs)).unwrap();
+        writeln!(query_tail, "(assert {})", smt_and(&pre_eqs));
 
         let s_d = format!("s_{d}");
         if let Some(post_smts) = &post_field_smts {
@@ -1570,34 +1567,32 @@ fn triage_single_cti(
             let _ = append_step(enc, &mut query_tail, &post_branches, Some(&s_d), post_step);
             let checking_typeok = matches!(target, Some(TriageTarget::StateTypeOk));
             if enc.state_typeok && !checking_typeok {
-                writeln!(query_tail, "(assert (typeok_{state_ty_idx} s_{post_step}))").unwrap();
+                writeln!(query_tail, "(assert (typeok_{state_ty_idx} s_{post_step}))");
             }
             let mut post_eqs = Vec::with_capacity(post_smts.len());
             for (fi, val_smt) in post_smts.iter().enumerate() {
                 post_eqs.push(format!("(= (T_{}_f{fi} s_{post_step}) {val_smt})", program.state.0));
             }
-            writeln!(query_tail, "(assert {})", smt_and(&post_eqs)).unwrap();
+            writeln!(query_tail, "(assert {})", smt_and(&post_eqs));
             let s_post = format!("s_{post_step}");
             match target {
                 Some(TriageTarget::StepPred(pred)) => {
                     let smt =
                         replace_ident(&replace_ident(&pred.smt, "s_cur", &s_d), "s_next", &s_post);
-                    writeln!(query_tail, "(assert (and (not (= {s_d} {s_post})) (not {smt})))")
-                        .unwrap();
+                    writeln!(query_tail, "(assert (and (not (= {s_d} {s_post})) (not {smt})))");
                 }
                 Some(TriageTarget::StatePred(pred)) => {
                     let smt = replace_ident(&pred.smt, "s_cur", &s_post);
-                    writeln!(query_tail, "(assert (not {smt}))").unwrap();
+                    writeln!(query_tail, "(assert (not {smt}))");
                 }
                 Some(TriageTarget::StateTypeOk) if enc.state_typeok => {
-                    writeln!(query_tail, "(assert (not (typeok_{state_ty_idx} {s_post})))")
-                        .unwrap();
+                    writeln!(query_tail, "(assert (not (typeok_{state_ty_idx} {s_post})))");
                 }
                 Some(TriageTarget::StateTypeOk) | None => {}
             }
         } else if let Some(TriageTarget::StatePred(pred)) = target {
             let smt = replace_ident(&pred.smt, "s_cur", &s_d);
-            writeln!(query_tail, "(assert (not {smt}))").unwrap();
+            writeln!(query_tail, "(assert (not {smt}))");
         }
 
         let check = session
@@ -1736,8 +1731,10 @@ fn encode_value_smt(enc: &Encoded<'_>, ty: spock_ir::Ty, val: &spock_ir::Value) 
                 let s = encode_value_smt(enc, *elem_ty, item)?;
                 units.push(format!("(seq.unit {s})"));
             }
-            if units.len() == 1 {
-                Some(units.pop().unwrap())
+            if units.len() == 1
+                && let Some(unit) = units.pop()
+            {
+                Some(unit)
             } else {
                 Some(format!("(seq.++ {})", units.join(" ")))
             }

@@ -514,8 +514,10 @@ impl<'a, 'p> Decoder<'a, 'p> {
                         row.into_iter().map(|(var, val)| format!("({var} {val})")).collect();
                     parts.push(format!("(let ({}) {body_str})", binds.join(" ")));
                 }
-                return if parts.len() == 1 {
-                    (parts.pop().unwrap(), true)
+                return if parts.len() == 1
+                    && let Some(part) = parts.pop()
+                {
+                    (part, true)
                 } else {
                     (format!("({op} {})", parts.join(" ")), true)
                 };
