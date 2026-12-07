@@ -23,7 +23,7 @@ exclude = [
 packs = ["rust", "structure", "spock", "typescript", "python", "bash", "yaml", "toml", "json", "lean"]
 dir = ".semguard/rules"
 warn = []
-deny = ["ir-is-the-contract", "workspace-versions", "cloudflare-no-public-urls", "spock-bug-model"]
+deny = ["ir-is-the-contract", "workspace-versions", "cloudflare-no-public-urls", "spock-bug-model", "rust/no-unwrap"]
 # Every Python file here is a command-line script (red team, benchmarks), where printing is
 # the output, not stray debugging in a library.
 off = ["python/no-print"]
