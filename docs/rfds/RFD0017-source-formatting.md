@@ -1,0 +1,121 @@
+# RFD0017 - Source formatting
+
+- Feature Name: `source-formatting`
+- Status: Draft
+- Start Date: 2026-12-07
+
+## Summary
+
+Add `spock fmt`: one comment-preserving formatter for complete Spock source files,
+also usable from stdin and from `spock_syntax::format`. Parse before rendering and
+verify the rendered token/trivia stream before returning it. The command discovers
+the same project-local `./spec` tree as the other suite commands, supports explicit
+files/directories, and prepares every selected source before writing any of them.
+Keep formatting separate from checking models, proving properties and grading
+`expect`.
+
+## Guide-level explanation
+
+```sh
+spock fmt                       # recursively format ./spec
+spock fmt spec/ examples/foo.spock
+spock fmt --check                # CI: do not write; exit 1 if formatting differs
+spock fmt -                      # stdin to stdout, for editor integrations
+```
+
+Formatting uses four spaces, LF endings, a final newline for nonempty files and a
+100-column target. Declarations and statement blocks are multiline; short sets,
+maps, records, argument lists and choices can remain compact. It preserves literal
+spelling, parentheses, optional commas, item order and comments. It does not sort
+declarations, rewrite predicates or normalize numeric values.
+
+Missing/empty selections, invalid syntax and I/O errors exit 150. Check mode
+exits 0 when every selected file is formatted and 1 when any needs formatting.
+Stdin cannot be combined with paths; stdin check mode emits no source and returns
+the same 0/1 grading. Type errors and unresolved imports do not prevent formatting:
+the formatter parses each file, not the project or its state space.
+
+## Reference-level explanation
+
+### Source preservation
+
+The syntax parser discards trivia, and its AST folds certain expressions. Therefore
+printing the AST alone cannot preserve comments or literal spelling. Use the AST
+only to identify structural roles: blocks versus collection braces, generic type
+delimiters, unary operators, closure pipes, indexes and declaration boundaries.
+Render the original token lexemes, recovering comments from the validated gaps
+between lexer spans. Never reconstruct source text from evaluated literal values.
+
+Use the `pretty` document renderer rather than implementing a line-breaking engine.
+Allocate documents in its arena so long flat files do not create recursively
+dropped chains of reference-counted documents. Block-comment internal text is
+verbatim except CRLF normalization; comment lines are not reflowed. Terminal CRs in
+line comments normalize with their line endings, including at EOF.
+
+Preserve the interleaving of significant token lexemes and comment text. Preserve
+adjacency of consecutive angle tokens and of a minus followed by a fixed-width
+literal: the parser distinguishes shifts from spaced angle tokens and
+`-128i8` from unary negation of `128i8`. Equal token kinds alone are insufficient.
+Re-lex and reparse the result and reject it before any write if these invariants
+do not hold. Tests additionally cover idempotence, grammar constructs and the
+repository's parseable ordinary corpus.
+
+### File ownership and effects
+
+Share path discovery with the CLI, including directory-symlink cycle avoidance.
+Format files without models too. Deduplicate selected canonical paths, so overlapping
+directory arguments do not cause repeated writes.
+
+First read, parse and render every selected file; an invalid source leaves all
+files untouched. Before writing, reject changed read-only files and file symlinks:
+check mode may inspect them, but write mode must not silently replace a link or
+modify its target. Preserve permission mode bits when atomically replacing a regular file
+with a temporary file in the same directory.
+
+Recheck the original bytes immediately before replacement, rejecting already-visible
+concurrent edits. This is not a filesystem compare-and-swap: a race remains between
+the check and rename. Replacement is atomic per file, not a transaction across the
+suite. A later write error may leave earlier files formatted; report the error and
+never claim that the complete batch succeeded.
+
+### Editor and CLI scope
+
+The stdin interface is the reusable seam for later editor formatting providers.
+Do not install editor commands or alter user settings as part of this command.
+Do not run the formatter over the shared repository and commit unrelated whitespace.
+
+The proposed `any`/`exists` redesign is separate. Until the parser accepts
+`any x: X { a(x), b(x) }`, keep its existing nested-choice spelling. A future
+canonicalization may flatten a redundant choice wrapper only with explicit
+scope/comment rules and semantic tests; this formatter does not emit unsupported
+syntax or hoist guards and bindings.
+
+The agreed check/prove suite UX (shared selectors, parallel work, expectations,
+traces by default and a quiet reporter) is also separate. Formatting operates on
+files, not model verdicts, so it has no model selector or `expect` grading.
+
+## Drawbacks and alternatives
+
+- Preserving lexemes and optional punctuation is conservative: equivalent spellings
+  may not converge to one token stream. It avoids changing meaning or discarding
+  user material while the language evolves.
+- AST-only printing would be simpler, but loses comments, parentheses and the
+  distinction between literal and unary fixed-width negation.
+- A whitespace-only heuristic cannot reliably distinguish sets, records, blocks,
+  generics and shifts. Parsed structural roles keep those choices explicit.
+- A full lossless concrete syntax tree would support broader refactoring and editor
+  services, but is not required for safe formatting. Trivia recovery is confined to
+  lexer-validated gaps; it is not a second general language parser.
+- The width is a target, not a guarantee: long identifiers and preserved comment
+  lines are not split. Configuration, range formatting, import sorting and language
+  rewrites are outside this initial slice.
+
+## Tests
+
+Golden layouts cover declarations, bodies, expressions and comments. Property-style
+tests format twice and compare the preserved stream across diverse whitespace
+variants. Parseable source corpus tests never rewrite repository files. CLI tests
+exercise real files: recursive discovery, explicit paths, stdin, check mode,
+invalid-batch preflight, permissions, symlinks, overlap, and visible concurrent edits.
+Run parser/CLI suites, editor drift tests, native workspace Clippy and wasm Clippy;
+the formatter's pure library must remain usable by the wasm dependency graph.
