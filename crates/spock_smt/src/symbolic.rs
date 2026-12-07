@@ -13,6 +13,7 @@ use spock_ir::{Program, Span, TypeDefKind};
 use crate::{
     decode::{DecodedState, decode_int, decode_state_with_card},
     encode::{Branch, Encoded, NamedPred, encode_for, smt_and, smt_or},
+    progress::{Silent, TriageEvent, TriageObserver, TriageVerdict},
     prove::replace_ident,
     solver::{CheckSat, Session, Solver},
 };
@@ -1296,7 +1297,7 @@ fn triage_cti_reachability_here(
 ) -> Option<CtiReachability> {
     let enc = encode_for(program, options.solver).ok()?;
     let mut session = Session::start(options.solver, options.timeout, false).ok()?;
-    triage_single_cti(&enc, &mut session, pre, None, None, None, options, None)
+    triage_single_cti(&enc, &mut session, pre, None, None, None, options, None, &|_| {})
 }
 
 /// Runs bounded CTI reachability triage on every failure in `report` that carries a decoded
@@ -1318,14 +1319,27 @@ pub fn triage_failure_ctis(
     report: &crate::prove::ProveReport,
     options: &TriageOptions,
 ) -> Vec<Option<CtiReachability>> {
-    crate::stack::on_big_stack(|| triage_failure_ctis_here(program, report, options))
+    triage_failure_ctis_with_progress(program, report, options, &Silent)
 }
 
-/// [`triage_failure_ctis`], on this thread's stack.
+/// [`triage_failure_ctis`], reporting live progress to `observer`: the number of failures to
+/// triage, then for each failure in order its start, every depth searched and its verdict (see
+/// [`crate::TriageEvent`]). Every event is delivered before this returns.
+pub fn triage_failure_ctis_with_progress(
+    program: &Program,
+    report: &crate::prove::ProveReport,
+    options: &TriageOptions,
+    observer: &dyn TriageObserver,
+) -> Vec<Option<CtiReachability>> {
+    crate::stack::on_big_stack(|| triage_failure_ctis_here(program, report, options, observer))
+}
+
+/// [`triage_failure_ctis_with_progress`], on this thread's stack.
 fn triage_failure_ctis_here(
     program: &Program,
     report: &crate::prove::ProveReport,
     options: &TriageOptions,
+    observer: &dyn TriageObserver,
 ) -> Vec<Option<CtiReachability>> {
     let crate::prove::ProveOutcome::Failed { failures } = &report.outcome else {
         return Vec::new();
@@ -1344,88 +1358,90 @@ fn triage_failure_ctis_here(
     let deadline = Instant::now() + total_budget;
     let bounded_opts =
         TriageOptions { solver: options.solver, max_depth: options.max_depth, timeout: per_query };
+    observer.observe(TriageEvent::Planned { failures: failures.len() });
     failures
         .iter()
-        .map(|f| {
-            if Instant::now() >= deadline {
-                return None;
-            }
-            let pre = f.cti.pre.as_ref()?;
-            // For step obligations, require a decoded post-state and the failing target predicate
-            // so we never report "real bug" across incompatible abstract instances.
-            match f.kind {
-                crate::prove::ObligationKind::StepInductive => {
-                    let post = f.cti.post.as_ref()?;
-                    let target_pred = enc
-                        .invariants
-                        .iter()
-                        .chain(&enc.inductive)
-                        .chain(&enc.inductive_invariants)
-                        .find(|p| p.name == f.target)?;
-                    triage_single_cti(
-                        &enc,
-                        &mut session,
-                        pre,
-                        Some(post),
-                        f.action,
-                        Some(TriageTarget::StatePred(target_pred)),
-                        &bounded_opts,
-                        Some(deadline),
-                    )
-                }
-                crate::prove::ObligationKind::StepProperty => {
-                    let post = f.cti.post.as_ref()?;
-                    let target_pred = enc.step_properties.iter().find(|p| p.name == f.target)?;
-                    triage_single_cti(
-                        &enc,
-                        &mut session,
-                        pre,
-                        Some(post),
-                        f.action,
-                        Some(TriageTarget::StepPred(target_pred)),
-                        &bounded_opts,
-                        Some(deadline),
-                    )
-                }
-                crate::prove::ObligationKind::StepType => {
-                    let post = f.cti.post.as_ref()?;
-                    triage_single_cti(
-                        &enc,
-                        &mut session,
-                        pre,
-                        Some(post),
-                        f.action,
-                        Some(TriageTarget::StateTypeOk),
-                        &bounded_opts,
-                        Some(deadline),
-                    )
-                }
-                crate::prove::ObligationKind::SafetyInvariant => {
-                    let target_pred = enc
-                        .invariants
-                        .iter()
-                        .chain(&enc.inductive)
-                        .chain(&enc.inductive_invariants)
-                        .find(|p| p.name == f.target)?;
-                    triage_single_cti(
-                        &enc,
-                        &mut session,
-                        pre,
-                        None,
-                        None,
-                        Some(TriageTarget::StatePred(target_pred)),
-                        &bounded_opts,
-                        Some(deadline),
-                    )
-                }
-                crate::prove::ObligationKind::Vacuity
-                | crate::prove::ObligationKind::InitType
-                | crate::prove::ObligationKind::InitInductive
-                | crate::prove::ObligationKind::InitProperty
-                | crate::prove::ObligationKind::WellDefined => None,
-            }
+        .enumerate()
+        .map(|(index, failure)| {
+            observer.observe(TriageEvent::CtiStarted {
+                failure: index,
+                kind: failure.kind,
+                label: failure.label.clone(),
+            });
+            let on_depth = |depth| {
+                observer.observe(TriageEvent::DepthStarted {
+                    failure: index,
+                    depth,
+                    max_depth: bounded_opts.max_depth,
+                });
+            };
+            let result =
+                triage_failure(&enc, &mut session, failure, &bounded_opts, deadline, &on_depth);
+            observer.observe(TriageEvent::CtiFinished {
+                failure: index,
+                verdict: TriageVerdict::of(result.as_ref()),
+            });
+            result
         })
         .collect()
+}
+
+/// Triages one failure's CTI, or returns `None` when it has no pre-state to search for, its
+/// kind cannot be triaged, or the budget has run out.
+fn triage_failure(
+    enc: &Encoded<'_>,
+    session: &mut Session,
+    failure: &crate::prove::Failure,
+    options: &TriageOptions,
+    deadline: Instant,
+    on_depth: &dyn Fn(usize),
+) -> Option<CtiReachability> {
+    use crate::prove::ObligationKind;
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let pre = failure.cti.pre.as_ref()?;
+    let state_pred = || {
+        enc.invariants
+            .iter()
+            .chain(&enc.inductive)
+            .chain(&enc.inductive_invariants)
+            .find(|p| p.name == failure.target)
+    };
+    // For step obligations, require a decoded post-state and the failing target predicate so we
+    // never report "real bug" across incompatible abstract instances.
+    let (post, action, target) = match failure.kind {
+        ObligationKind::StepInductive => {
+            let post = failure.cti.post.as_ref()?;
+            (Some(post), failure.action, TriageTarget::StatePred(state_pred()?))
+        }
+        ObligationKind::StepProperty => {
+            let post = failure.cti.post.as_ref()?;
+            let target_pred = enc.step_properties.iter().find(|p| p.name == failure.target)?;
+            (Some(post), failure.action, TriageTarget::StepPred(target_pred))
+        }
+        ObligationKind::StepType => {
+            let post = failure.cti.post.as_ref()?;
+            (Some(post), failure.action, TriageTarget::StateTypeOk)
+        }
+        ObligationKind::SafetyInvariant => (None, None, TriageTarget::StatePred(state_pred()?)),
+        ObligationKind::Vacuity
+        | ObligationKind::InitType
+        | ObligationKind::InitInductive
+        | ObligationKind::InitProperty
+        | ObligationKind::WellDefined => return None,
+    };
+    triage_single_cti(
+        enc,
+        session,
+        pre,
+        post,
+        action,
+        Some(target),
+        options,
+        Some(deadline),
+        on_depth,
+    )
 }
 
 enum TriageTarget<'a> {
@@ -1444,6 +1460,7 @@ fn triage_single_cti(
     target: Option<TriageTarget<'_>>,
     options: &TriageOptions,
     deadline: Option<Instant>,
+    on_depth: &dyn Fn(usize),
 ) -> Option<CtiReachability> {
     if enc.init_branches.is_empty() {
         return Some(CtiReachability::Unreachable { depth: options.max_depth });
@@ -1527,6 +1544,7 @@ fn triage_single_cti(
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
             return None;
         }
+        on_depth(d);
         if d > 0 {
             if enc.next_branches.is_empty() {
                 return Some(CtiReachability::Unreachable { depth: options.max_depth });

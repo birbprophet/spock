@@ -19,6 +19,10 @@ use crate::{
     cache::VcCache,
     decode::{DecodedState, decode_state_with_card},
     encode::{Branch, Encoded, NamedPred, Skolem, encode_for},
+    progress::{
+        ObligationId, ObligationOutcome, ObligationPlan, ObligationScope, ProofSource,
+        ProveObserver, ProvePhase, ProveProgress, Silent,
+    },
     sexp::{Sexp, parse_one},
     solver::{CheckSat, Session, Solver},
 };
@@ -154,10 +158,22 @@ pub struct ProveReport {
 }
 
 enum VcResult {
-    Proved,
+    Proved(ProofSource),
     Failed(Failure),
     Unknown(UnknownObligation),
     Error(String),
+}
+
+impl VcResult {
+    /// The verdict this result reports as an obligation's live progress.
+    fn progress_outcome(&self) -> ObligationOutcome {
+        match self {
+            VcResult::Proved(source) => ObligationOutcome::Proved(*source),
+            VcResult::Failed(_) => ObligationOutcome::Failed,
+            VcResult::Unknown(u) => ObligationOutcome::Unknown { reason: u.reason.clone() },
+            VcResult::Error(message) => ObligationOutcome::Error { message: message.clone() },
+        }
+    }
 }
 
 struct VcTask {
@@ -182,19 +198,34 @@ struct VcTask {
 /// Proves the safety invariants, step properties, and initial properties of `program`'s model
 /// by induction using an external SMT solver.
 pub fn prove(program: &Program, options: &ProveOptions) -> ProveReport {
-    crate::stack::on_big_stack(|| prove_here(program, options))
+    prove_with_progress(program, options, &Silent)
 }
 
-/// [`prove`], on this thread's stack.
-fn prove_here(program: &Program, options: &ProveOptions) -> ProveReport {
+/// [`prove`], reporting live progress to `observer`: phases, the obligation plan once it is
+/// built, and each obligation's start and outcome (see [`crate::ProveEvent`]). The report is the
+/// one [`prove`] returns, and every event is delivered before this returns.
+pub fn prove_with_progress(
+    program: &Program,
+    options: &ProveOptions,
+    observer: &dyn ProveObserver,
+) -> ProveReport {
+    crate::stack::on_big_stack(|| prove_here(program, options, &ProveProgress::new(observer)))
+}
+
+/// [`prove_with_progress`], on this thread's stack.
+fn prove_here(program: &Program, options: &ProveOptions, progress: &ProveProgress) -> ProveReport {
     let started = Instant::now();
 
     // 0. Fast path: pure-Rust in-process EPR + CDCL + RUP prover (microseconds, zero external
     //    solver). Falls back seamlessly to SMT-LIB2 for out-of-fragment specs or CTI decoding.
+    if !options.dump_smt {
+        progress.phase(ProvePhase::Epr);
+    }
     if !options.dump_smt
         && let crate::epr::EprStatus::Proved { obligations, proved_total_maps } =
             crate::epr::try_prove(program, options.check_vacuity)
     {
+        progress.epr_proved(obligations);
         return ProveReport {
             obligations,
             proved: obligations,
@@ -207,6 +238,7 @@ fn prove_here(program: &Program, options: &ProveOptions) -> ProveReport {
         };
     }
 
+    progress.phase(ProvePhase::Encoding);
     let enc = match encode_for(program, options.solver) {
         Ok(enc) => enc,
         Err(err) => {
@@ -226,6 +258,7 @@ fn prove_here(program: &Program, options: &ProveOptions) -> ProveReport {
     // 0.5. Verify every bound constant evaluates cleanly and stays inside its declared type
     //      (exit 150 on failure, matching `spock_engine`).
     if !enc.const_checks.is_empty() {
+        progress.phase(ProvePhase::ConstantChecks);
         match Session::start(options.solver, options.timeout, options.dump_smt) {
             Ok(mut session) => match check_const_checks(&enc, options.solver, &mut session) {
                 Ok(ConstCheckResult::AllOk) => {}
@@ -289,6 +322,7 @@ fn prove_here(program: &Program, options: &ProveOptions) -> ProveReport {
 
     // 1. Optional vacuity check on assumptions.
     if options.check_vacuity && !enc.assumptions.is_empty() {
+        progress.phase(ProvePhase::Vacuity);
         match check_assumptions_sat(&enc, options) {
             Ok(CheckSat::Sat) => {}
             Ok(CheckSat::Unsat) => {
@@ -348,6 +382,7 @@ fn prove_here(program: &Program, options: &ProveOptions) -> ProveReport {
     let assumptions = assumptions_smt(&enc);
     let vc_cache = (!options.dump_smt && !options.no_cache)
         .then(|| {
+            progress.phase(ProvePhase::CacheLoad);
             VcCache::open_with(
                 options.no_cache,
                 options.cache_dir.as_deref(),
@@ -361,13 +396,14 @@ fn prove_here(program: &Program, options: &ProveOptions) -> ProveReport {
 
     // 2. Automatically prove total-map domain invariants for `State` map fields (soundness:
     //    only kept if Z3 proves both `Init => dom_f` and `TypeOK /\ dom_f /\ Next => dom_f'`).
+    if !enc.total_map_candidates.is_empty() {
+        progress.phase(ProvePhase::TotalMaps);
+    }
     let (proved_dom_fns, proved_total_maps) =
         match prove_total_maps(&enc, &assumptions, vc_cache.as_ref(), options) {
             Ok(res) => res,
             Err(message) => {
-                if let Some(c) = &vc_cache {
-                    c.commit();
-                }
+                commit_cache(vc_cache.as_ref(), progress);
                 return ProveReport {
                     obligations: 0,
                     proved: 0,
@@ -382,37 +418,16 @@ fn prove_here(program: &Program, options: &ProveOptions) -> ProveReport {
         };
 
     // 3. Build all proof obligations (with static frame/identity pruning).
+    progress.phase(ProvePhase::Planning);
     let (tasks, statically_proved) = build_tasks(&enc, &proved_dom_fns);
     let total = tasks.len() + statically_proved;
+    progress.planned(ObligationPlan { statically_proved, queued: tasks.len() });
 
-    // 4. Execute remaining obligations in parallel, reusing one warm solver session per worker
-    //    thread (non-incremental `(reset)` per VC) and answering unchanged proved VCs from the
-    //    BLAKE3 cache without spawning a solver.
-    let run_all = || -> Vec<VcResult> {
-        if options.dump_smt {
-            tasks.par_iter().map(|task| run_task_fresh(&enc, &assumptions, task, options)).collect()
-        } else {
-            tasks
-                .par_iter()
-                .map_init(
-                    || Option::<Session>::None,
-                    |slot, task| {
-                        run_task_pooled(&enc, &assumptions, vc_cache.as_ref(), slot, task, options)
-                    },
-                )
-                .collect()
-        }
-    };
-    // Every obligation is encoded and decoded on a worker, so the workers get the big stack
-    // too (P1-AA); `num_threads(0)` is rayon's default count.
-    let results = if !cfg!(target_family = "wasm") {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(options.workers)
-            .stack_size(crate::stack::STACK_BYTES)
-            .build();
-        match pool {
-            Ok(pool) => pool.install(run_all),
-            Err(e) => {
+    // 4. Execute remaining obligations in parallel.
+    let results =
+        match solve_tasks(&enc, &assumptions, vc_cache.as_ref(), &tasks, options, progress) {
+            Ok(results) => results,
+            Err(message) => {
                 return ProveReport {
                     obligations: total,
                     proved: statically_proved,
@@ -421,24 +436,19 @@ fn prove_here(program: &Program, options: &ProveOptions) -> ProveReport {
                     unknowns: Vec::new(),
                     proved_total_maps,
                     elapsed: started.elapsed(),
-                    outcome: ProveOutcome::Error { message: e.to_string(), span: None },
+                    outcome: ProveOutcome::Error { message, span: None },
                 };
             }
-        }
-    } else {
-        run_all()
-    };
+        };
 
-    if let Some(c) = &vc_cache {
-        c.commit();
-    }
+    commit_cache(vc_cache.as_ref(), progress);
 
     let mut proved = statically_proved;
     let mut failures = Vec::new();
     let mut unknowns = Vec::new();
     for res in results {
         match res {
-            VcResult::Proved => proved += 1,
+            VcResult::Proved(_) => proved += 1,
             VcResult::Failed(f) => failures.push(f),
             VcResult::Unknown(u) => unknowns.push(u),
             VcResult::Error(message) => {
@@ -475,6 +485,77 @@ fn prove_here(program: &Program, options: &ProveOptions) -> ProveReport {
         proved_total_maps,
         elapsed: started.elapsed(),
         outcome,
+    }
+}
+
+/// Runs every planned obligation in parallel, reusing one warm solver session per worker thread
+/// (non-incremental `(reset)` per VC) and answering unchanged proved VCs from the BLAKE3 cache
+/// without spawning a solver. Results are in plan order; `Err` means the worker pool could not
+/// start.
+fn solve_tasks(
+    enc: &Encoded<'_>,
+    assumptions: &str,
+    vc_cache: Option<&VcCache>,
+    tasks: &[VcTask],
+    options: &ProveOptions,
+    progress: &ProveProgress,
+) -> Result<Vec<VcResult>, String> {
+    let run_all = || -> Vec<VcResult> {
+        progress.phase(ProvePhase::Solving);
+        if options.dump_smt {
+            tasks
+                .par_iter()
+                .enumerate()
+                .map(|(index, task)| {
+                    let scope = progress.start(ObligationId::new(index), task.kind, &task.label);
+                    let res = run_task_fresh(enc, assumptions, task, options, &scope);
+                    scope.finish(res.progress_outcome());
+                    res
+                })
+                .collect()
+        } else {
+            tasks
+                .par_iter()
+                .enumerate()
+                .map_init(
+                    || Option::<Session>::None,
+                    |slot, (index, task)| {
+                        let scope =
+                            progress.start(ObligationId::new(index), task.kind, &task.label);
+                        let res = run_task_pooled(
+                            enc,
+                            assumptions,
+                            vc_cache,
+                            slot,
+                            task,
+                            options,
+                            &scope,
+                        );
+                        scope.finish(res.progress_outcome());
+                        res
+                    },
+                )
+                .collect()
+        }
+    };
+    if cfg!(target_family = "wasm") {
+        return Ok(run_all());
+    }
+    // Every obligation is encoded and decoded on a worker, so the workers get the big stack
+    // too (P1-AA); `num_threads(0)` is rayon's default count.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(options.workers)
+        .stack_size(crate::stack::STACK_BYTES)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(pool.install(run_all))
+}
+
+/// Persists this run's cache hits and newly proved VCs, if the cache is open.
+fn commit_cache(vc_cache: Option<&VcCache>, progress: &ProveProgress) {
+    if let Some(cache) = vc_cache {
+        progress.phase(ProvePhase::CacheCommit);
+        cache.commit();
     }
 }
 
@@ -1635,6 +1716,7 @@ fn run_task_fresh(
     assumptions: &str,
     task: &VcTask,
     options: &ProveOptions,
+    scope: &ObligationScope,
 ) -> VcResult {
     let mut session = match Session::start(options.solver, options.timeout, options.dump_smt) {
         Ok(s) => s,
@@ -1649,7 +1731,7 @@ fn run_task_fresh(
         if let Ok((CheckSat::Unsat, _)) =
             crosscheck_abstract_unsat(enc, &mut session, assumptions, fast_body, sat, false)
         {
-            return VcResult::Proved;
+            return VcResult::Proved(ProofSource::Solver);
         }
         if session.reset().is_err() {
             session = match Session::start(options.solver, options.timeout, options.dump_smt) {
@@ -1671,7 +1753,7 @@ fn run_task_fresh(
         sat,
         task.has_pre || task.has_post,
     );
-    finish_task(enc, &mut session, task, sat)
+    finish_task(enc, &mut session, task, sat, scope)
 }
 
 fn run_task_pooled(
@@ -1681,6 +1763,7 @@ fn run_task_pooled(
     slot: &mut Option<Session>,
     task: &VcTask,
     options: &ProveOptions,
+    scope: &ObligationScope,
 ) -> VcResult {
     let fast_keys: Vec<_> =
         cache.map(|c| task.fast_bodies.iter().map(|fb| c.key(fb)).collect()).unwrap_or_default();
@@ -1688,7 +1771,7 @@ fn run_task_pooled(
     if let Some(c) = cache
         && (fast_keys.iter().any(|&k| c.is_proved(k)) || body_key.is_some_and(|k| c.is_proved(k)))
     {
-        return VcResult::Proved;
+        return VcResult::Proved(ProofSource::Cache);
     }
     // Reuse one warm solver process per worker thread, resetting via `(reset)` before each VC
     // rather than `(push 1)`/`(pop 1)` so Z3 runs full non-incremental tactics and avoids its
@@ -1713,7 +1796,7 @@ fn run_task_pooled(
             if let (Some(c), Some(&k)) = (cache, fast_keys.get(i)) {
                 c.record_proved(k);
             }
-            return VcResult::Proved;
+            return VcResult::Proved(ProofSource::Solver);
         }
     }
     let query = session
@@ -1730,8 +1813,8 @@ fn run_task_pooled(
         query,
         task.has_pre || task.has_post,
     );
-    let res = finish_task(enc, session, task, query);
-    if matches!(res, VcResult::Proved)
+    let res = finish_task(enc, session, task, query, scope);
+    if matches!(res, VcResult::Proved(_))
         && let (Some(c), Some(k)) = (cache, body_key)
     {
         c.record_proved(k);
@@ -1941,9 +2024,10 @@ fn finish_task(
     session: &mut Session,
     task: &VcTask,
     sat: Result<(CheckSat, Option<usize>), String>,
+    scope: &ObligationScope,
 ) -> VcResult {
     match sat {
-        Ok((CheckSat::Unsat, _)) => VcResult::Proved,
+        Ok((CheckSat::Unsat, _)) => VcResult::Proved(ProofSource::Solver),
         Ok((CheckSat::Sat, abstract_card)) => {
             if task.uncertain_order {
                 return VcResult::Unknown(UnknownObligation {
@@ -1952,6 +2036,9 @@ fn finish_task(
                     reason: format!("evaluation order: {}", task.target),
                     smt: session.transcript().map(str::to_owned),
                 });
+            }
+            if task.has_pre || task.has_post {
+                scope.decoding_cti();
             }
             let pre = if task.has_pre {
                 decode_state_with_card(enc, session, "s_cur", None, &[], abstract_card).ok()
@@ -2030,6 +2117,72 @@ pub(crate) fn replace_ident(input: &str, from: &str, to: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ProveEvent;
+
+    #[test]
+    fn solver_errors_finish_their_obligation_and_later_obligations_still_run() {
+        let source = r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self) -> State { require self.x < 5; Self { x: self.x + 1 } }
+    fn bounded(self) -> Bool { self.x >= 0 && self.x <= 5 }
+}
+model m { init = State::init; next = State::step; deadlock = false; invariants = [State::bounded]; }
+"#;
+        let program = spock_types::load_all("test.spock", source, Some("m")).expect("valid spec");
+        let options = ProveOptions { workers: 1, no_cache: true, ..ProveOptions::default() };
+        let enc = encode_for(&program, options.solver).expect("encodes");
+        let assumptions = assumptions_smt(&enc);
+        let (mut tasks, _) = build_tasks(&enc, &[]);
+        assert!(!tasks.is_empty());
+        // A query naming an undeclared constant: z3 answers it with an error, not a verdict.
+        tasks.insert(
+            0,
+            VcTask {
+                kind: ObligationKind::SafetyInvariant,
+                label: "broken query".to_owned(),
+                action: None,
+                target: "broken".to_owned(),
+                fast_bodies: Vec::new(),
+                body: "(assert undeclared_constant)\n".to_owned(),
+                has_pre: false,
+                has_post: false,
+                step_args: Vec::new(),
+                uncertain_order: false,
+            },
+        );
+
+        let events = std::sync::Mutex::new(Vec::new());
+        let observer = |event| events.lock().expect("recorder lock").push(event);
+        let progress = ProveProgress::new(&observer);
+        let results =
+            solve_tasks(&enc, &assumptions, None, &tasks, &options, &progress).expect("a pool");
+        let events = events.into_inner().expect("recorder lock");
+
+        assert!(matches!(&results[0], VcResult::Error(m) if m.contains("undeclared_constant")));
+        assert!(results[1..].iter().all(|r| matches!(r, VcResult::Proved(ProofSource::Solver))));
+        assert_eq!(events.first(), Some(&ProveEvent::Phase(ProvePhase::Solving)));
+        let finished = events
+            .iter()
+            .filter_map(|event| match event {
+                ProveEvent::ObligationFinished { id, outcome, finished, .. } => {
+                    Some((id.index(), outcome.clone(), *finished))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(finished.len(), tasks.len());
+        for (position, (index, outcome, count)) in finished.iter().enumerate() {
+            assert_eq!(*count, position + 1);
+            assert_eq!(*outcome, results[*index].progress_outcome());
+        }
+        let broken = finished.iter().find(|(index, ..)| *index == 0).expect("broken finished");
+        assert!(
+            matches!(&broken.1, ObligationOutcome::Error { message } if message.contains("undeclared_constant")),
+            "{events:#?}"
+        );
+    }
 
     #[test]
     fn written_fields_detects_stutter_partial_update_and_fallback() {
