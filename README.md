@@ -103,6 +103,7 @@ $ spock test examples/
 
 ## Go deeper
 
+- [Editor support](editors/README.md) adds Spock syntax highlighting to Neovim and VS Code.
 - [The book (draft)](https://spock.leostera.dev/book) teaches spock from the first spec.
 - [The examples](examples/README.md) each ask one question about a system.
 - [The language guide](docs/rfds/RFD0001-spock-language.md#guide-level-explanation) covers
