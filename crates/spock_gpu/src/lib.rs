@@ -9,6 +9,7 @@ pub mod eval;
 pub mod layout;
 pub mod lower;
 pub mod msl;
+mod source;
 
 #[cfg(target_os = "macos")]
 pub mod metal_rt;
