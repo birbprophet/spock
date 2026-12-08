@@ -188,7 +188,7 @@ export function bookCover(): string {
   </section>
 
   <section class="contents" aria-labelledby="contents-heading">
-    <p>Chapters 9–12 use features on <a href="https://github.com/leostera/spock/tree/main">Spock’s main branch</a>, not in the v0.12 release. Run their examples with a Spock binary built from that checkout, from its repository root.</p>
+    <p>This draft follows <a href="https://github.com/leostera/spock/tree/main">Spock’s main branch</a>, which has changes not in the published 0.13.0 release: <code>exists</code> for Boolean questions, the <code>Nat</code> type, and <code>spock check</code> and <code>spock prove</code> grading each model against its <code>expect</code>. Run the chapters with a Spock binary built from that checkout; the <a href="https://github.com/leostera/spock/blob/main/docs/migration.md">migration guide</a> lists what changed since 0.13.0.</p>
     <h2 id="contents-heading">Contents</h2>
     <ol class="toc">
       ${rows}

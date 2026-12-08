@@ -8,7 +8,10 @@ Syntax highlighting and `.spock` file support:
 
 These are local integrations, not published editor packages. They do not provide a
 language server, diagnostics, completion, formatting or a Tree-sitter parser.
-Colors come from your editor theme; no theme is required.
+Colors come from your editor theme; no theme is required. On main, an editor's external
+formatter setting can run `spock fmt -`, which formats stdin to stdout and writes nothing
+when the source doesn't parse ([RFD0017](../docs/rfds/RFD0017-source-formatting.md)); these
+integrations don't configure it.
 
 ## Maintain the syntax
 

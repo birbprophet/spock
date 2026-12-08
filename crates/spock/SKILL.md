@@ -11,14 +11,17 @@ behavior of a model of the spec, and reports the shortest one that breaks an inv
 property. `spock prove` proves invariants by induction across unbounded types and constants.
 `spock` (or `spock test`) runs a directory of models in parallel against each model's
 `expect` (including bug models and unbounded proofs). `spock trace` checks a log of a real
-run against the spec and its invariants. On 180 models ported from the TLA+ examples it
-gives TLC's answers.
+run against the spec and its invariants. A separate parity oracle compares actual answers
+with TLC on the translated corpus; historical runs do not validate a newer build by themselves.
 
 ## Install
 
 ```console
 $ cargo install --locked spock-cli
 ```
+
+That command installs the published release. The main-only sections and `Nat` example
+below need a CLI built from the matching checkout; do not mix them with a 0.13.0 binary.
 
 Or from npm / Bun (prebuilt binaries for macOS, Linux and Windows): `bun add -D spock-cli`
 and then `bun run spock`.
@@ -35,7 +38,9 @@ Proof progress reports phases, elapsed time and real obligation counts on stderr
 states explored; quiet/JSON suppress it. An induction CTI may be unreachable, not a bug.
 These suite changes, `Nat`, `exists` and rooted imports are not in published 0.13.0.
 `spock skill` prints this file. `spock check --help`, `spock prove --help`,
-`spock test --help`, `spock trace --help` and `spock fmt --help` list every option.
+`spock test --help`, `spock trace --help`, `spock generate --help` and `spock fmt --help`
+list every option. [Moving from 0.13.0 to main](../../docs/migration.md) explains the syntax,
+import and exit-code migration.
 
 ## Work in this order
 
@@ -135,6 +140,9 @@ model finishes {
     deadlock = false;
 }
 ```
+
+These transcripts use `--ignore-expect` to show raw engine answers and exit codes.
+Normal suite commands grade `expect` while retaining the same actual counterexamples.
 
 ```console
 $ spock check jobs.spock --model three_workers --ignore-expect
@@ -397,8 +405,10 @@ A model picks the values to check with and what must hold. A file may have sever
 ## Formatting
 
 `spock fmt` uses four spaces, a 100-column target and LF endings. It preserves comments,
-literal spellings, parentheses and item order. It does not rewrite the language, sort
-imports or require models to type-check. Invalid syntax in a selected file prevents
+literal spellings, parentheses and item order, except for checked canonicalization of
+redundant bound choices (`any p: P { any { a(p), b(p) } }` to flat arms when scope/comments
+permit). It does not migrate Boolean `any` to `exists`, sort imports or require models to
+type-check. Invalid syntax in a selected file prevents
 batch writes. Write mode refuses changed read-only files and file symlinks; check mode
 can inspect them. Each replacement is atomic, but the batch is not a transaction. These
 commands are available on main, not in the published 0.13.0 release.
@@ -409,36 +419,40 @@ commands are available on main, not in the published 0.13.0 release.
 |---|---|
 | `spock` | defaults to `spock test` recursively under `./spec` |
 | `spock check` | recursively checks every model under `./spec`; `--model NAME` selects matching names across files |
-| `spock check FILE` | checks the file's only model |
+| `spock check [PATHS...]` | checks every selected model in files/directories against `expect`, including multi-model files |
 | `spock check FILE --model NAME` | checks one model of several |
 | `spock check FILE --gpu` | GPU-accelerated exact-state check (Apple Silicon Metal / Linux CUDA; automatic CPU fallback) |
 | `spock check FILE --symbolic --depth N` | bounded symbolic model checking via SMT up to N steps |
-| `spock prove FILE [--model NAME]` | automatic inductive proof (pure-Rust EPR + Z3/cvc5) |
+| `spock prove [PATHS...] [--model NAME]` | proves the selected models' applicable obligations (in-process EPR + Z3/cvc5), then grades their expectations |
 | `spock test [PATHS...]` | runs every model in files/dirs in parallel against its `expect`; defaults to `./spec` |
 | `spock trace FILE TRACE` | checks a run log (file or `-` for stdin) against a model |
 | `spock types FILE [--model NAME]` | writes TypeScript declarations for that model's JSON trace events to stdout |
 | `spock fmt [PATHS...]` | formats files/directories recursively; defaults to `./spec`, including helper libraries |
 | `spock fmt --check [PATHS...]` | does not write; exits 1 if any selected source needs formatting |
 | `spock fmt -` | formats stdin to stdout, without loading imports or checking models |
-| `--filter SUBSTR` | `spock test`: run only models whose `FILE MODEL` contains SUBSTR |
-| `--workers N` | uses N threads, one per core by default |
+| `spock generate FILE --model NAME --json` | lists model-derived action/guard/write opportunities without searching |
+| `spock generate FILE --model NAME --search --json` | searches within its state budget; unreached/unsupported work remains visible |
+| `--filter SUBSTR` | check/prove/test: select models whose `FILE MODEL` contains SUBSTR |
+| `--workers N` | one total suite search/solver budget; default `$SPOCK_WORKERS`, otherwise available cores |
+| `--root DIR` | fixed module root for check/prove/test/trace/types/generate; without suite paths, also selects DIR |
+| `--quiet` | check/prove/test: dots/E, unexpected details and summary; grading is unchanged |
+| `--ignore-expect` | check/prove/test: use raw actual-outcome exits instead of expectation grading |
 | `--max-distinct N` | stops with an error after N distinct states |
-| `--json` | prints one JSON report; default `spock check --json` emits one report per model as JSON lines |
+| `--json` | check/prove: actual-report JSONL plus assessment metadata; test: one version-1 aggregate; trace/generate emit their own document formats; types writes TypeScript |
 | `--no-cache` | checks again, even when the cache has the answer |
 
-| Exit code | Means |
+| Default interface | Exit policy on main |
 |---|---|
-| 0 | nothing is violated; for `spock test`, all match; for `spock trace`, a behavior matches; for `spock prove`, all obligations proved |
-| 1 | `spock test`: one or more models didn't match their `expect`; `spock fmt --check`: formatting differs |
-| 10 | an assumption is false |
-| 11 | a deadlock |
-| 12 | an invariant, inductive obligation, or field range is violated |
-| 13 | a step property or temporal property is violated |
-| 14 | `spock trace`: no behavior matches the trace |
-| 15 | `spock prove` / `--symbolic`: solver returned `unknown` or timed out |
-| 16 | `spock trace`: trace conformed to the model, but failed a coverage gate |
-| 150 | an error in the spec or the trace, or while checking or formatting |
-| 2 | the command line is wrong |
+| `check` / `prove` | 0: all expectations match completely; 1: unexpected semantic answer; 15: unknown/incomplete scope; 150: source/checker/infrastructure error |
+| `test` | 0: all cases match; 1: a case fails (including case errors); 150: selection/discovery/infrastructure failure |
+| `fmt --check` | 0: already formatted; 1: differs; 150: selection/syntax/I/O failure |
+| Invalid command line | 2 |
+
+For raw check/prove exits, pass `--ignore-expect`: 0/actual success, 10/false assumptions,
+11/deadlock (check), 12/invariant or inductive obligation, 13/property, 15/unknown and
+150/error. A raw success exit alone is not a complete proof when scope is unchecked.
+`trace` retains 0/match, 12/invariant, 13/step property, 14/divergence, 16/matched but failed
+coverage gates, and 150/error. It never grades the model's `expect`.
 
 - `spock check --gpu` JIT-compiles bit-packed exact-state kernels to Apple Silicon Metal
   (macOS) or zero-SDK NVIDIA CUDA/PTX (Linux) with zero lossy fingerprints, replaying
@@ -446,7 +460,9 @@ commands are available on main, not in the published 0.13.0 release.
 - A check of the same model with the same options by the same build answers from the cache,
   and says so on stderr. Use `--no-cache` when timing.
 - `--json` prints `version`, `spec`, `model`, `outcome`, `distinct`, `generated`, `depth`,
-  `seconds`, `unchecked` and `trace`. `outcome.kind` is `ok`, `assumption`, `invariant`,
+  `seconds`, `unchecked` and `trace`, plus CLI `expected`, `expectation_matched` and
+  `passed`. Suite success may include an expected counterexample; inspect `outcome`, not
+  just the process exit. `outcome.kind` is `ok`, `assumption`, `invariant`,
   `step_property`, `property`, `deadlock` or `error`. A violation has a `name`, and an error
   has a `message` and a `location`. `trace` is a list of `{ action, args, state }`.
 - In JSON, a struct is an object, a set, a sequence or a tuple is an array, a map is an
@@ -511,7 +527,8 @@ still pass the recorded lines to `spock trace`.
   always includes `"coverage"`).
 - On a failed `spock prove`, spock automatically triages CTI pre-states up to
   `--triage-depth N` (default 6; 0 disables) to tell you whether a pre-state is reachable
-  (real bug, with witness trace) or unreachable within N steps (strengthen `inductive`).
+  (with a concrete witness) or not found within N steps. The latter leaves reachability
+  beyond the bound unresolved; it does not prove the CTI unreachable.
 
 In a Rust test, with `spock_trace = "0.13"` and `serde_json = "1"`:
 
@@ -536,7 +553,7 @@ and engine, depend on `spock_trace` with `default-features = false`.
 
 ## Mistakes to avoid
 
-- **A state space that never ends.** A field of type `Int` that only grows makes the check
+- **A state space that never ends.** A field of type `Int` or `Nat` that only grows makes the check
   run until memory runs out. Give the field a range, add a constraint, or pass
   `--max-distinct`.
 - **Forgetting `terminal = State::is_done;` or `deadlock = false;`** for a system that is
@@ -566,7 +583,8 @@ and engine, depend on `spock_trace` with `default-features = false`.
 | `VARIABLES x, pc` | `struct State { x: Int, pc: Map<Proc, Pc> }` |
 | `CONSTANT Proc`, and `Proc <- {a, b}` in the `.cfg` | `type Proc;`, and `type Proc = {a, b};` in a model |
 | `Init`, `Next` | `action init() -> State`, `action next(self) -> State` |
-| `\E p \in Proc : A(p)` | `any p: Proc { self.a(p) }` |
+| `\E p \in Proc : A(p)` when `A` is an action | `any p: Proc { self.a(p) }` |
+| `\E p \in Proc : P(p)` when `P` is a predicate | `exists p: Proc { self.p(p) }` |
 | `\A p \in Proc : pc[p] = "done"` | `all p: Proc { self.pc[p] == Done }` |
 | an enabling condition | `require cond;` |
 | `x' = x + 1 /\ pc' = [pc EXCEPT ![p] = "done"] /\ UNCHANGED y` | `Self { ..self, x: self.x + 1, pc: self.pc.update(p, Done) }` |

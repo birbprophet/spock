@@ -178,6 +178,7 @@ What to notice:
 |---|---|
 | `Bool` | `true`, `false` |
 | `Int` | 64-bit signed integers; overflow is an error in `spock check` (`spock prove` and `--symbolic` use unbounded integers, RFD0009) |
+| `Nat` | 0, 1, 2, …; unbounded in SMT, checked i64 representation on CPU, never negative (RFD0018) |
 | `lo..hi`, `lo..=hi` | integers in a range, with constant bounds |
 | `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64` | fixed-width unsigned or signed integers, with checked arithmetic by default |
 | `Set<T>` | finite sets |
@@ -424,24 +425,36 @@ A model may start from another in the same file with `..base;` first:
 `model bug { ..fixed; const CHECK = false; }` keeps `fixed`'s types, constants and
 settings, and replaces any it sets itself.
 
-`spock check spec.spock --model name` checks one model; a file with one model needs no
-`--model`. `--workers N` sets how many cores the engine uses (all of them by default), and
-`--max-distinct N` stops it with an error after `N` distinct states. `--json` prints the
-report as JSON (RFD0003). The exit codes are TLC's: 0 when nothing is violated, 10 a false
-assumption, 11 a deadlock, 12 an invariant, 13 a property, and 150 an error in the spec or
-while checking it.
+On unreleased main, `spock check [PATHS...]`, `spock prove [PATHS...]` and `spock test`
+select every model under `./spec` by default, or under explicit files/directories.
+`--model NAME` selects matching names across files; `--filter SUBSTR` narrows `FILE MODEL`.
+A file with several models needs no selector to run them all. `--workers N` is one total
+search/solver budget; its default is `$SPOCK_WORKERS`, otherwise the available cores.
+`--max-distinct N` caps explicit-state exploration. Full output includes expected failing
+traces; `--quiet` changes presentation only. Proof progress reports real phases and
+obligation counts on stderr; quiet and JSON suppress it.
+
+Default check/prove exits are 0/all expectations match completely, 1/unexpected semantic
+answer, 15/incomplete or unknown, and 150/source/checker/infrastructure error. For raw
+actual-outcome exits (0, 10/assumption, 11/deadlock, 12/invariant, 13/property), pass
+`--ignore-expect`. `--json` emits actual-report JSONL with additive assessment fields;
+`test --json` retains its version-1 aggregate. RFD0021 is the authoritative suite contract;
+[the migration guide](../migration.md) separates main from published 0.13.0 behavior.
 
 `spock trace spec.spock run.jsonl --model name` checks a trace of a system's run against the
 model (RFD0008), as JSON lines or as `spock check` prints a behavior. It exits 0 when a
-behavior of the model matches the trace, 14 when none does, and 150 for an error in the spec
-or the trace.
+behavior of the model matches the trace, 12/13 for a checked invariant/step-property
+violation, 14 when none matches, 16 for a matching trace that fails coverage gates, and
+150 for a source/trace/checker error. Trace never grades `expect`.
 
 `spock test [PATHS...]` checks every model in the given `.spock` files and directories in
 parallel, comparing each outcome against its `expect` setting (`ok` by default, or
 `deadlock`, `assumption`, `invariant`, `step_property` or `property`, the last four
 optionally naming one of the model's items, as `expect = invariant(State::safe);`). It
-exits 0 when every model matches and 1 when any fails. `spock check` ignores `expect` and
-keeps its own exit codes.
+exits 0 when every model matches and 1 when a case fails; selection/discovery or
+infrastructure failures exit 150. Main's check and prove use the same expectation grading.
+An expected counterexample is a passing regression, not a claim that the model is safe.
+Unknown, unchecked scope and empty proof scope never become complete proof successes.
 
 ## Reference-level explanation
 
@@ -535,7 +548,10 @@ The checker computes each expression's type from its parts, and checks it agains
 its position declares: a parameter, a field, a result, a `let` with an annotation. Empty
 literals (`{}`, `[]`, `None`) need such a position, or another branch of their `if` or
 `match`: `if done { None } else { Some(x) }`. Two types are compatible if they are equal
-once ranges are read as `Int`. There are no implicit conversions.
+once ranges are read as `Int`, with the Nat rules in RFD0018: Nat widens to Int, and an
+Int crossing into a declared Nat is checked by `ToNat` (negative values are errors).
+Supported nested boundaries preserve that guarantee; unrebuildable positions are rejected.
+Nominal fixed-width integers do not gain implicit width/signedness conversions.
 
 `match` must cover every value of its scrutinee's type, with its arms together:
 `match (a, b)` may list the four pairs of `Some(_)` and `None`. The checker names a value

@@ -4,7 +4,7 @@ const POOL_SPEC = `// Workers take jobs from a pool: any job, or always the leas
 
 type Worker;
 
-const JOBS: Int;
+const JOBS: Nat;
 type Job = 0..JOBS;
 
 struct State {
@@ -36,11 +36,11 @@ impl State {
     }
 
     action any_job(self) -> State {
-        any w: Worker { any { self.take_any(w), self.finish(w) } }
+        any w: Worker { self.take_any(w), self.finish(w) }
     }
 
     action least_job(self) -> State {
-        any w: Worker { any { self.take_least(w), self.finish(w) } }
+        any w: Worker { self.take_least(w), self.finish(w) }
     }
 
     fn no_job_lost(self) -> Bool {
@@ -100,6 +100,32 @@ model divide {
 model lookup {
     ..divide;
     invariants = [State::two_is_owned];
+}`;
+
+const ASK_SPEC = `// A Boolean question written with the step chooser, \`any\`.
+
+struct State {
+    todo: Set<Int>,
+}
+
+impl State {
+    action init() -> State {
+        State { todo: {0, 1, 2} }
+    }
+
+    action next(self) -> State {
+        Self { ..self }
+    }
+
+    fn has_late_card(self) -> Bool {
+        any j in self.todo { j > 1 }
+    }
+}
+
+model ask {
+    init = State::init;
+    next = State::next;
+    invariants = [State::has_late_card];
 }`;
 
 const GUARDED_SPEC = `// Guard every partial operation on the left before running it.
@@ -263,6 +289,15 @@ export const ch4: Chapter = {
     },
     {
       kind: 'qa',
+      id: 'f16a',
+      q: ['Could we write `any j in self.todo { j > 1 }` inside a `fn` and get the same `Bool`?'],
+      a: [
+        'Not with Spock main. It rejects that spelling: “`any` chooses steps, in an action; for a Boolean quantifier write `exists x: T { .. }`”.',
+        'Published 0.13.0 has no `exists`; there, the Boolean question is spelled with `any`.',
+      ],
+    },
+    {
+      kind: 'qa',
       id: 'f17',
       q: ['If only card `0` remains, does that test succeed?'],
       a: ['No, the pile is not empty, but none of its elements qualifies.'],
@@ -270,7 +305,7 @@ export const ch4: Chapter = {
     {
       kind: 'qa',
       id: 'f18',
-      q: ['What happens to the same `any` test when there are no cards?'],
+      q: ['What happens to the same `exists` test when there are no cards?'],
       a: ['It returns false. There is no element that could make the test true.'],
     },
     {
@@ -282,7 +317,7 @@ export const ch4: Chapter = {
     {
       kind: 'rule',
       title: 'The Rule of Empty Quantifiers',
-      body: ['An empty collection has no counterexample to an `all` test and no witness for an `any` test.'],
+      body: ['An empty collection has no counterexample to an `all` test and no witness for an `exists` test.'],
     },
 
     // A slot for each worker
@@ -427,6 +462,21 @@ export const ch4: Chapter = {
     },
     {
       kind: 'qa',
+      id: 'f36aa',
+      q: ['How does one `any` offer every worker both taking and finishing?'],
+      a: [
+        'List both steps as arms of one binder. For each worker, every enabled arm is a possible step from the same state.',
+        'Spock main also accepts the nested spelling, `any w: Worker { any { .. } }`, and `spock fmt` rewrites it to this flat one.',
+      ],
+      aCode: {
+        look: 'editor',
+        text: `action least_job(self) -> State {
+    any w: Worker { self.take_least(w), self.finish(w) }
+}`,
+      },
+    },
+    {
+      kind: 'qa',
       id: 'f36b',
       q: ['What difference does that narrowing make in the two-worker, three-job pool?'],
       a: ['`any_order` visits 44 distinct states; `in_order` visits 22. Those are measured counts for this model, not a general rule that `choose` halves a search.'],
@@ -531,6 +581,7 @@ export const ch4: Chapter = {
   files: [
     { filename: 'pool.spock', content: POOL_SPEC },
     { filename: 'oops.spock', content: OOPS_SPEC },
+    { filename: 'ask.spock', content: ASK_SPEC },
     { filename: 'guarded.spock', content: GUARDED_SPEC },
   ],
   checks: [
@@ -561,6 +612,15 @@ export const ch4: Chapter = {
       model: 'lookup',
       expectExit: 150,
       expectContains: ["the key isn't in the map"],
+    },
+    {
+      command: 'check',
+      specFile: 'ask.spock',
+      model: 'ask',
+      expectExit: 150,
+      expectContains: [
+        '`any` chooses steps, in an action; for a Boolean quantifier write `exists x: T { .. }`',
+      ],
     },
     {
       command: 'check',

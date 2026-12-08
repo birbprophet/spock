@@ -12,8 +12,9 @@ parallel scheduling and expectation assessment. Show each result and every avail
 counterexample by default, including expected bugs. `--quiet` is only a reporter:
 completion dots and `E`, followed by unexpected failures and a summary. Add honest live
 proof progress from typed prover events, not a fabricated state-exploration counter.
-This is a proposal for the user-authorized implementation, superseding the command
-split described in RFD0013; the trace assertion contract is unchanged.
+This records the contract implemented on main after v0.13.0, not yet released; it
+supersedes the command split described in RFD0013 and in older RFDs' exit-code tables, and
+the trace assertion contract is unchanged. Published v0.13.0 keeps the separate commands.
 
 ## Motivation
 
@@ -40,13 +41,17 @@ counterexample. Quiet output uses `.` for a matched case and `E` for every unexp
 unknown, unchecked or erroneous result. After the completion line, print failure detail
 and the summary. File errors remain visible and do not stop other selected models.
 
-Proof progress is model-scoped, for example:
+Proof progress is model-scoped, for example (final lines on stdout, the live line on
+stderr):
 
 ```
-PROVED mutex_small: 24/24 obligations
-CTI mutex_bug: State::enter preserves State::safe
-[spinner] mutex_large: 17/42 obligations finished, 4 running, 12.8s
+mutex_small: proved 24/24 obligations in 0.04 s
+mutex_bug: failed (23/24 proved, 1 failed in 0.03 s)
+⠙ spec/mutex.spock mutex_large: checking proof obligations · 17/42 obligations finished · 4 running [00:00:12]
 ```
+
+A redirected stderr gets `proving spec/mutex.spock mutex_large: preparing`, then a plain
+line of the same progress every two seconds.
 
 Before planning finishes show the actual phase and elapsed time, without a percentage
 or made-up total. Counterexample reachability checks are a separate phase. Terminal
@@ -101,8 +106,11 @@ A vacuity failure is not safety proof success.
 
 An induction counterexample may be unreachable. A model's `expect = invariant(...)`
 requires a known reachable violation (e.g. an initiation failure), not merely a matching
-name on an inductive-step CTI. Keep CTI, reachable violation, unknown, unsupported and
-proved evidence distinct. Do not introduce an implicit `expect = CTI` interpretation.
+name on an inductive-step CTI. The current grader recognizes matching initiation
+failures directly; consecution CTIs stay incomplete for a violation expectation even
+when separate bounded triage reaches the pre-state. Preserve that witness without
+claiming triage was used to discharge the regression grade. Keep CTI, reachable
+violation, unknown, unsupported and proved evidence distinct. Do not introduce an implicit `expect = CTI` interpretation.
 Bounded triage cannot establish unreachability beyond its search depth.
 
 Default check/prove suite exits: 0 when all cases match and their applicable scope is

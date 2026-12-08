@@ -4,7 +4,8 @@
 //! untouched. The assessment is read from its typed outcome, never from a rendered report:
 //! a complete answer that meets the expectation matches; runtime errors, limits, unknowns,
 //! unchecked requirements and models with nothing to prove never do. A counterexample to
-//! induction is not a reachable violation, so it never meets `expect = invariant(..)`.
+//! induction alone supplies no reachability proof. Consecution CTIs do not meet
+//! `expect = invariant(..)` under the current conservative grading policy.
 
 use spock_engine::{Outcome, Report};
 use spock_ir::{Program, TypeDefKind};
@@ -379,8 +380,8 @@ fn failed_verdict(expect: &Expect, failures: &[Failure]) -> Verdict {
     }
     match expect {
         Expect::Ok => Verdict::Mismatch,
-        // Only counterexamples to induction: whether the expected violation is reachable is
-        // unknown.
+        // Consecution CTIs alone do not meet a reachable-violation expectation. Grading
+        // stays conservative; separate bounded triage may still report a reachable witness.
         _ if failures.iter().all(|f| is_cti_only(f.kind)) => Verdict::Incomplete,
         _ => Verdict::Mismatch,
     }
@@ -424,7 +425,9 @@ fn describe_failures(report: &ProveReport, failures: &[Failure], expect: &Expect
         ObligationKind::InitProperty => format!("property({target})"),
         kind if is_cti_only(kind) => {
             if matches!(expect, Expect::Invariant(_) | Expect::StepProperty(_)) {
-                format!("counterexample to induction for {target}, not a reachable violation")
+                format!(
+                    "counterexample to induction for {target}; not graded as an expected reachable violation"
+                )
             } else {
                 format!("{target} is not inductive")
             }
@@ -489,7 +492,10 @@ mod tests {
         ] {
             let report = proof(ProveOutcome::Failed { failures: vec![failure(kind, true)] }, 1);
             assert_eq!(proof_verdict(&expect, &report, &[], true), Verdict::Incomplete);
-            assert!(describe_proof(&report, &[], &expect).contains("not a reachable violation"));
+            assert!(
+                describe_proof(&report, &[], &expect)
+                    .contains("not graded as an expected reachable violation")
+            );
         }
     }
 

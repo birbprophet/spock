@@ -203,7 +203,8 @@ messages it sent.
 
 ```text
 Item       = .. | Use | Spec
-Use        = "use" Ident ["as" Ident] ("{" { Given } "}" | ";")
+Use        = "use" ModulePath ["as" Ident] ("{" { Given } "}" | ";")
+ModulePath = Ident { "/" Ident }
 Given      = "type" Ident "=" TypeExpr ";" | "const" Ident "=" Expr ";"
 Spec       = "spec" Ident "{" { SpecEntry } "}"
 SpecEntry  = "init" "=" Path ";" | "next" "=" Path ";" | "fairness" "=" Expr ";"
@@ -212,11 +213,13 @@ Refinement = Path "via" Path
 ```
 
 `use`, `as` and `spec` become keywords. `via` is one only between a refinement's spec and
-its function, so that it stays a name elsewhere.
+its function, so that it stays a name elsewhere. A module path is read from the graph's
+source root, never from the importer's directory ([RFD0020](RFD0020-rooted-modules.md)).
 
 ### Names and files
 
-- `use m` binds `m` in the using file. `m::X` is the used file's item `X`,
+- `use m` binds `m` in the using file; `use lib/m` binds its last name, `m`, unless `as`
+  names an alias (RFD0020). `m::X` is the used file's item `X`,
   `m::State::f` its method `f`, and `m::n::X` an item of a file that `m` uses as `n`. A
   constructor is found from the type a position expects, as in one file:
   `consensus::Phase::Done`, or `Done` where a `consensus::Phase` is expected. Where
@@ -230,8 +233,9 @@ its function, so that it stays a name elsewhere.
   constant, `type Node = 1..=N;`, follows from the constant.
 - Two `use`s of the same file with different givens are two instances, as TLA+'s
   `INSTANCE .. WITH` makes: `use paxos as small { const MAX_BALLOT = 1; }`.
-- A file can't use itself, directly or through other files. `spock check` reads every
-  file a check uses, once, and RFD0002's cache keys on all of them. An error in a used
+- A file can't use itself, directly or through other files: the `use` that closes the
+  cycle is an error naming it (RFD0020). `spock check` reads every file a check uses, once,
+  by its identity, and RFD0002's cache keys on all of them. An error in a used
   file is reported in that file.
 
 ### Meaning

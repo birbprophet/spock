@@ -13,7 +13,8 @@
 once for its whole source graph: `--root DIR` if given, else the entry file's nearest
 ancestor directory named `spec`, else the entry file's own directory. Every module is read
 once, by its file's identity, and a module that uses itself, directly or through others, is
-an error that names the cycle: `b -> lib/a -> b`.
+an error that names the cycle: `b -> lib/a -> b`. This is implemented on main after v0.13.0
+and not yet released; v0.13.0 reads `use m;` next to the importing file (RFD0005).
 
 ## Motivation
 
