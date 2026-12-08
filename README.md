@@ -142,7 +142,9 @@ See [moving from 0.13.0 to main](docs/migration.md) before upgrading syntax or a
 
 - [Migration guide](docs/migration.md) covers `exists`/`any`, `Nat`, rooted imports,
   suite exits, JSON and formatter behavior on unreleased main.
-- [Editor support](editors/README.md) adds Spock syntax highlighting to Neovim and VS Code.
+- [Editor support](editors/README.md) includes one-line Neovim installation, a
+  [Tree-sitter grammar](editors/tree-sitter-spock/README.md) with highlighting/fold/indent
+  queries for the editor ecosystem, and VS Code syntax highlighting.
 - [The book (draft)](https://spock.leostera.dev/book) teaches spock from the first spec.
 - [The examples](examples/README.md) each ask one question about a system.
 - [The language guide](docs/rfds/RFD0001-spock-language.md#guide-level-explanation) covers
