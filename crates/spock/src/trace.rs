@@ -29,6 +29,9 @@ pub struct TraceArgs {
     /// [default: 1000000].
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     max_states: Option<u64>,
+    /// Allow at most N hidden steps between consecutive trace events (default: unbounded).
+    #[arg(long, value_name = "N")]
+    max_hidden: Option<usize>,
     /// Fail unless every leaf action reachable from `next` is exercised by the trace.
     #[arg(long)]
     require_all_actions: bool,
@@ -87,8 +90,10 @@ pub fn run(args: TraceArgs) -> ExitCode {
         }
     };
     let defaults = Options::default();
-    let options =
-        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
+    let options = Options {
+        max_states: args.max_states.map_or(defaults.max_states, |n| n as usize),
+        max_hidden: args.max_hidden,
+    };
     let report = spock_engine::validate(&program, &trace, &options);
     let coverage = match &report.outcome {
         Outcome::Matches { behavior } => Some(TraceCoverage::of(&program, &trace, behavior)),

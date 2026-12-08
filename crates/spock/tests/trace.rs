@@ -621,3 +621,48 @@ model m { init = State::init; next = State::next; deadlock = false; }
     assert_eq!(v["outcome"]["kind"], "matches");
     assert_eq!(v["coverage"]["missing_fields"], serde_json::json!([]));
 }
+
+#[test]
+fn max_hidden_bounds_hidden_steps_per_invocation() {
+    let trace = "State::init\nState::send(0)\nState::send(1)\nState::send(2)\n  inbox = {0, 1, 2}\n\
+                 State::recv(2)\n  inbox = {}\n";
+    let d = dir(&[("two_losses.trace", trace)]);
+
+    // 0 or 1 hidden step is not enough to lose both 0 and 1 in the gap before recv(2).
+    for limit in ["0", "1"] {
+        let (code, report) = json(
+            d.path(),
+            &[
+                "trace",
+                "channel.spock",
+                "two_losses.trace",
+                "--model",
+                "unlogged_losses",
+                "--max-hidden",
+                limit,
+            ],
+        );
+        assert_eq!(code, 14, "limit {limit}: {report}");
+        assert_eq!(report["outcome"]["kind"], "diverges");
+        assert_eq!(report["outcome"]["line"], 6);
+    }
+
+    // 2 hidden steps matches with exactly two hidden `State::lose` steps.
+    let (code, report) = json(
+        d.path(),
+        &[
+            "trace",
+            "channel.spock",
+            "two_losses.trace",
+            "--model",
+            "unlogged_losses",
+            "--max-hidden",
+            "2",
+        ],
+    );
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["outcome"]["kind"], "matches");
+    let hidden_count =
+        report["behavior"].as_array().unwrap().iter().filter(|s| s["line"].is_null()).count();
+    assert_eq!(hidden_count, 2);
+}
