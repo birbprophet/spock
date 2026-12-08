@@ -3,11 +3,14 @@
 Syntax highlighting and `.spock` file support:
 
 - [Neovim](spock.nvim/README.md): file detection, highlighting and buffer-local comments.
+  [Install with LazyVim / lazy.nvim](spock.nvim/README.md#install-with-lazyvim--lazynvim)
+  without manually cloning the repository.
 - [VS Code](vscode-spock/README.md): a declarative language extension, highlighting,
   comment toggling and bracket pairing.
 
-These are local integrations, not published editor packages. They do not provide a
-language server, diagnostics, completion, formatting or a Tree-sitter parser.
+These integrations live in this repository, not separately published editor packages.
+They do not provide a language server, diagnostics, completion, formatting or a
+Tree-sitter parser.
 Colors come from your editor theme; no theme is required. On main, an editor's external
 formatter setting can run `spock fmt -`, which formats stdin to stdout and writes nothing
 when the source doesn't parse ([RFD0017](../docs/rfds/RFD0017-source-formatting.md)); these
