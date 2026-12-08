@@ -24,6 +24,7 @@ pub(crate) mod properties;
 pub mod requires;
 pub(crate) mod rt;
 pub(crate) mod search;
+pub mod simulate;
 pub(crate) mod split;
 pub(crate) mod symmetry;
 pub(crate) mod threads;
@@ -115,6 +116,20 @@ pub fn validate_on(
     backend: Backend,
 ) -> trace::Report {
     crate::trace::validate(program, trace, options, backend)
+}
+
+/// Generates deterministic seeded random-walk traces of `program`'s model (RFD0016).
+pub fn simulate(program: &spock_ir::Program, options: &simulate::Options) -> simulate::Report {
+    simulate_on(program, options, Backend::default())
+}
+
+/// [`simulate`], with the code run by `backend`.
+pub fn simulate_on(
+    program: &spock_ir::Program,
+    options: &simulate::Options,
+    backend: Backend,
+) -> simulate::Report {
+    crate::simulate::simulate(program, options, backend)
 }
 
 #[cfg(test)]

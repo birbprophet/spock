@@ -69,7 +69,7 @@ enum Command {
     Trace(trace::TraceArgs),
     /// Emit TypeScript types for the JSON trace of a model of a `.spock` file.
     Types(types_cmd::TypesArgs),
-    /// Discover model-derived test opportunities; search explicitly or select one ID.
+    /// Discover model-derived test opportunities, or generate seeded random-walk traces (`--simulate`).
     Generate(generate::Args),
     /// Check every model in `.spock` files and directories against its `expect` setting.
     ///

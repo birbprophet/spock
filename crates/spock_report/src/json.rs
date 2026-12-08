@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
 use spock_engine::{
-    Ending, Outcome, Report, State, Value,
+    Ending, Outcome, Report, State, Value, simulate,
     trace::{self, Difference, Matched, Miss, Why},
 };
 use spock_ir::{Field, Program, Seen, Trace, Ty, Type, TypeDefKind, positional};
@@ -967,6 +967,97 @@ impl Serialize for WhyJson<'_> {
         }
         map.end()
     }
+}
+
+#[derive(Serialize)]
+struct SimulatedTraceJson<'a> {
+    index: usize,
+    steps: Vec<Step<'a>>,
+}
+
+#[derive(Serialize)]
+struct SimulateJson<'a> {
+    version: u32,
+    spec: &'a str,
+    model: Option<&'a str>,
+    seed: u64,
+    requested_traces: usize,
+    depth: usize,
+    outcome: Kind<'a>,
+    generated: u64,
+    seconds: f64,
+    unchecked: &'a [String],
+    traces: Vec<SimulatedTraceJson<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    trace: Vec<Step<'a>>,
+}
+
+/// The report of `spock generate --simulate --json`.
+pub fn simulate_report(
+    spec: &str,
+    program: &Program,
+    report: &simulate::Report,
+    location: Option<Location>,
+) -> String {
+    let outcome = match &report.outcome {
+        Outcome::Ok => Kind::Ok,
+        Outcome::AssumptionViolated { name } => Kind::Assumption { name },
+        Outcome::InvariantViolated { name, .. } => Kind::Invariant { name },
+        Outcome::PropertyViolated { name, .. } => Kind::StepProperty { name },
+        Outcome::TemporalViolated { name, .. } => Kind::Property { name },
+        Outcome::Deadlock { .. } => Kind::Deadlock,
+        Outcome::Error { message, .. } => Kind::Error { message, location },
+    };
+    let traces = report
+        .traces
+        .iter()
+        .map(|t| SimulatedTraceJson {
+            index: t.index,
+            steps: t.steps.iter().map(|state| Step { program, state }).collect(),
+        })
+        .collect();
+    let trace = report.outcome.trace().iter().map(|state| Step { program, state }).collect();
+    to_string(&SimulateJson {
+        version: 1,
+        spec,
+        model: Some(&program.model.name),
+        seed: report.seed,
+        requested_traces: report.requested_traces,
+        depth: report.depth,
+        outcome,
+        generated: report.generated,
+        seconds: report.elapsed.as_secs_f64(),
+        unchecked: &report.unchecked,
+        traces,
+        trace,
+    })
+}
+
+/// The report of `spock generate --simulate --json` when the spec or options failed before
+/// simulation ran.
+pub fn simulate_error(
+    spec: &str,
+    model: Option<&str>,
+    seed: u64,
+    requested_traces: usize,
+    depth: usize,
+    message: &str,
+    location: Option<Location>,
+) -> String {
+    to_string(&SimulateJson {
+        version: 1,
+        spec,
+        model,
+        seed,
+        requested_traces,
+        depth,
+        outcome: Kind::Error { message, location },
+        generated: 0,
+        seconds: 0.0,
+        unchecked: &[],
+        traces: Vec::new(),
+        trace: Vec::new(),
+    })
 }
 
 /// `{"path": "pc[a]", "seen": .., "spec": ..}`: the path as a trace's key writes it, what the

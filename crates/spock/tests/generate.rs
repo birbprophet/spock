@@ -433,3 +433,106 @@ fn generated_inputs_catch_a_wrong_write_and_replay_after_repair() {
     }
     assert!(caught, "the inputs must expose the injected wrong write");
 }
+
+#[test]
+fn simulate_generates_deterministic_traces_that_round_trip_through_spock_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("counter.spock");
+    std::fs::write(&path, SPEC).unwrap();
+
+    let one = call(
+        &path,
+        &["--model", "base", "--simulate", "--seed", "7", "--traces", "5", "--depth", "4"],
+    );
+    let two = call(
+        &path,
+        &["--model", "base", "--simulate", "--seed", "7", "--traces", "5", "--depth", "4"],
+    );
+    assert!(one.status.success(), "{}", String::from_utf8_lossy(&one.stderr));
+    let v1: Value = serde_json::from_slice(&one.stdout).unwrap();
+    let v2: Value = serde_json::from_slice(&two.stdout).unwrap();
+    assert_eq!(v1["version"], 1);
+    assert_eq!(v1["seed"], 7);
+    assert_eq!(v1["requested_traces"], 5);
+    assert_eq!(v1["depth"], 4);
+    assert_eq!(v1["outcome"]["kind"], "ok");
+    assert_eq!(v1["traces"], v2["traces"]);
+    let traces = v1["traces"].as_array().unwrap();
+    assert_eq!(traces.len(), 5);
+
+    // Every simulated trace's steps read back directly into `spock trace`.
+    for trace in traces {
+        let lines = trace["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let trace_file = dir.path().join("sim.jsonl");
+        std::fs::write(&trace_file, format!("{lines}\n")).unwrap();
+        let checked = Command::new(env!("CARGO_BIN_EXE_spock"))
+            .args(["trace", "--model", "base", "--json"])
+            .arg(&path)
+            .arg(&trace_file)
+            .output()
+            .unwrap();
+        assert_eq!(checked.status.code(), Some(0), "{}", String::from_utf8_lossy(&checked.stderr));
+    }
+
+    // Human-readable output works without --json.
+    let human = Command::new(env!("CARGO_BIN_EXE_spock"))
+        .args(["generate"])
+        .arg(&path)
+        .args(["--model", "base", "--simulate", "--seed", "7", "--traces", "3", "--depth", "2"])
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(human.status.success(), "{}", String::from_utf8_lossy(&human.stderr));
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("base: ok, simulated 3 traces (seed 7, max 2 steps"), "{stdout}");
+
+    // Weight parsing and conflict checks.
+    let weighted = call(
+        &path,
+        &[
+            "--model",
+            "base",
+            "--simulate",
+            "--seed",
+            "7",
+            "--traces",
+            "2",
+            "--depth",
+            "3",
+            "--weight",
+            "step=1/4",
+        ],
+    );
+    assert!(weighted.status.success(), "{}", String::from_utf8_lossy(&weighted.stderr));
+
+    let bad_weight = call(&path, &["--model", "base", "--simulate", "--weight", "missing=1/2"]);
+    assert_eq!(bad_weight.status.code(), Some(150));
+
+    let conflict = call(&path, &["--model", "base", "--simulate", "--search"]);
+    assert_eq!(conflict.status.code(), Some(2));
+}
+
+#[test]
+fn simulate_reports_invariant_violations_with_exit_12() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken.spock");
+    let text =
+        SPEC.replace("deadlock = false; }", "deadlock = false; invariants = [State::low]; }");
+    std::fs::write(&path, text).unwrap();
+
+    let failed = call(
+        &path,
+        &["--model", "base", "--simulate", "--seed", "1", "--traces", "3", "--depth", "5"],
+    );
+    assert_eq!(failed.status.code(), Some(12), "{}", String::from_utf8_lossy(&failed.stderr));
+    let v: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(v["outcome"]["kind"], "invariant");
+    assert_eq!(v["outcome"]["name"], "State::low");
+    assert_eq!(v["trace"].as_array().unwrap().len(), 3);
+}

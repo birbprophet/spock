@@ -227,6 +227,77 @@ pub fn check(sources: &Sources, report: &Report) -> String {
     out
 }
 
+/// The report of seeded random-walk simulation, as `spock generate --simulate` prints it.
+pub fn simulate(sources: &Sources, report: &spock_engine::simulate::Report) -> String {
+    let program = sources.program;
+    let palette = style::Palette(sources.color);
+    let model = palette.paint(style::HEADING, &program.model.name);
+    let behavior = |what: &str, trace: &[spock_engine::State]| {
+        format!(
+            "{}\n{}",
+            palette.paint(style::HEADING, format!("{what}, {}:", states(trace.len()))),
+            show::trace_in_color(program, trace, sources.color)
+        )
+    };
+    let mut out = match &report.outcome {
+        Outcome::Ok => String::new(),
+        Outcome::AssumptionViolated { name } => {
+            sources.error(format!("assumption {name} is false"), sources.function(name))
+        }
+        Outcome::InvariantViolated { name, trace } => {
+            sources.error(format!("invariant {name} is violated"), sources.function(name))
+                + &behavior("a simulated behavior to a state that violates it", trace)
+        }
+        Outcome::PropertyViolated { name, trace } => {
+            sources.error(format!("step property {name} is violated"), sources.function(name))
+                + &behavior("a simulated behavior whose last step violates it", trace)
+        }
+        Outcome::TemporalViolated { name, trace, .. } => {
+            sources.error(format!("temporal property {name} is violated"), sources.function(name))
+                + &behavior("a simulated behavior that violates it", trace)
+        }
+        Outcome::Deadlock { trace } => {
+            sources.error("deadlock".to_owned(), None)
+                + &behavior("a simulated behavior to a state with no successor", trace)
+        }
+        Outcome::Error { message, span, trace } => {
+            let mut out = sources.error(message.clone(), *span);
+            if !trace.is_empty() {
+                out += &behavior("while simulating from the last state of", trace);
+            }
+            out
+        }
+    };
+    let count = report.traces.len();
+    let traces_word = if count == 1 {
+        "1 trace".to_owned()
+    } else {
+        format!("{} traces", show::count(count as u64))
+    };
+    let headline = match &report.outcome {
+        Outcome::Ok => format!("ok, simulated {traces_word}"),
+        Outcome::AssumptionViolated { name } => format!("assumption {name} is false"),
+        Outcome::InvariantViolated { name, .. } => format!("invariant {name} is violated"),
+        Outcome::PropertyViolated { name, .. } => format!("step property {name} is violated"),
+        Outcome::TemporalViolated { name, .. } => format!("temporal property {name} is violated"),
+        Outcome::Deadlock { .. } => "deadlock".to_owned(),
+        Outcome::Error { .. } => "simulation failed".to_owned(),
+    };
+    let stats = palette.paint(
+        style::MUTED,
+        format!(
+            "(seed {}, max {} steps, {} generated in {})",
+            report.seed,
+            report.depth,
+            show::count(report.generated),
+            show::seconds(report.elapsed)
+        ),
+    );
+    let salute = if report.outcome == Outcome::Ok { " 🖖" } else { "" };
+    out += &format!("{model}: {headline} {stats}{salute}\n");
+    out
+}
+
 /// `1 state`, `5 states`.
 fn states(n: usize) -> String {
     if n == 1 { "1 state".to_owned() } else { format!("{n} states") }
