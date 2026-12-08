@@ -11,8 +11,10 @@ use serde_json::{Value, json};
 use spock_engine::{
     Coverage, Options, State, Status,
     cover::{Covered, Family},
+    simulate::{ActionWeight, Options as SimulateOptions},
 };
 use spock_ir::{ActionId, Program, Span};
+use spock_report::{Sources, json};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -33,6 +35,27 @@ pub struct Args {
     test: Option<String>,
     #[arg(long, default_value_t = 10_000)]
     max_distinct: u64,
+    /// Generate deterministic seeded random-walk traces instead of coverage opportunities.
+    #[arg(long, conflicts_with_all = ["search", "test"])]
+    simulate: bool,
+    /// Deterministic 64-bit PRNG seed for `--simulate` [default: 0].
+    #[arg(long, value_name = "SEED", default_value_t = 0, requires = "simulate")]
+    seed: u64,
+    /// Number of random-walk traces to generate with `--simulate` [default: 1].
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 1,
+        value_parser = clap::value_parser!(u64).range(1..),
+        requires = "simulate",
+    )]
+    traces: u64,
+    /// Maximum number of steps after the initial state per simulated trace [default: 20].
+    #[arg(long, value_name = "N", default_value_t = 20, requires = "simulate")]
+    depth: usize,
+    /// Action weights for `--simulate` (`ACTION=N` or `ACTION=N/D`, comma-separated or repeatable).
+    #[arg(long, value_name = "ACTION=WEIGHT", value_delimiter = ',', requires = "simulate")]
+    weight: Vec<String>,
     #[arg(long)]
     json: bool,
 }
@@ -528,7 +551,113 @@ fn generate(args: &Args) -> Result<Generated, String> {
     Ok(Generated { json, text, failed })
 }
 
+fn parse_weights(program: &Program, specs: &[String]) -> Result<Vec<ActionWeight>, String> {
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let step_names = spock_engine::trace::step_actions(program);
+    let mut out = Vec::with_capacity(specs.len());
+    for entry in specs {
+        let Some((name_part, ratio_part)) = entry.split_once('=') else {
+            return Err(format!("invalid --weight `{entry}`: expected ACTION=N or ACTION=N/D"));
+        };
+        let action_name = name_part.trim();
+        let ratio = ratio_part.trim();
+        if action_name.is_empty() || ratio.is_empty() {
+            return Err(format!("invalid --weight `{entry}`: expected ACTION=N or ACTION=N/D"));
+        }
+        let (numerator, denominator) = match ratio.split_once('/') {
+            Some((n, d)) => {
+                let num: u32 = n
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid weight numerator in `{entry}`"))?;
+                let den: u32 = d
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid weight denominator in `{entry}`"))?;
+                (num, den)
+            }
+            None => {
+                let num: u32 =
+                    ratio.parse().map_err(|_| format!("invalid weight value in `{entry}`"))?;
+                (num, 1)
+            }
+        };
+        if numerator == 0 || denominator == 0 {
+            return Err(format!(
+                "invalid --weight `{entry}`: numerator and denominator must be positive"
+            ));
+        }
+        let suffix = format!("::{action_name}");
+        let matches: Vec<ActionId> = program
+            .actions
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                step_names.contains(&a.name) && (a.name == action_name || a.name.ends_with(&suffix))
+            })
+            .map(|(i, _)| ActionId(i as u32))
+            .collect();
+        let action = match matches.as_slice() {
+            [id] => *id,
+            [] => return Err(format!("unknown step action `{action_name}` in --weight `{entry}`")),
+            _ => {
+                return Err(format!(
+                    "ambiguous action `{action_name}` in --weight `{entry}`; use the qualified name"
+                ));
+            }
+        };
+        out.push(ActionWeight { action, numerator, denominator });
+    }
+    Ok(out)
+}
+
+fn run_simulate(args: &Args) -> ExitCode {
+    let spec = args.spec.as_str();
+    let model = args.model.as_deref();
+    let traces = args.traces as usize;
+    let cannot = |message: &str, location: Option<json::Location>, text: &str| {
+        if args.json {
+            println!(
+                "{}",
+                json::simulate_error(spec, model, args.seed, traces, args.depth, message, location)
+            );
+        }
+        eprint!("{text}");
+        ExitCode::from(crate::SPEC_ERROR)
+    };
+    let (source, program) = match crate::load_with_root(spec, model, args.root.as_deref()) {
+        Ok(loaded) => loaded,
+        Err(not) => return cannot(&not.message, not.location, &not.text),
+    };
+    let weights = match parse_weights(&program, &args.weight) {
+        Ok(weights) => weights,
+        Err(message) => return cannot(&message, None, &format!("error: {message}\n")),
+    };
+    let options = SimulateOptions { seed: args.seed, traces, depth: args.depth, weights };
+    let report = spock_engine::simulate(&program, &options);
+    let color = crate::in_color(&std::io::stdout());
+    let sources =
+        Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
+    if args.json {
+        let location = match &report.outcome {
+            spock_engine::Outcome::Error { span: Some(span), .. } => {
+                crate::span_location(&sources, *span)
+            }
+            _ => None,
+        };
+        println!("{}", json::simulate_report(spec, &program, &report, location));
+    } else {
+        print!("{}", spock_report::simulate(&sources, &report));
+    }
+    ExitCode::from(report.outcome.exit_code() as u8)
+}
+
 pub fn run(args: Args) -> ExitCode {
+    if args.simulate {
+        return run_simulate(&args);
+    }
     match generate(&args) {
         Ok(generated) => {
             if args.json || args.test.is_some() {

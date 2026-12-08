@@ -17,9 +17,11 @@ independent observations, implementation-specific assertions, and controls.
 
 This is an integration proposal, not a claim about the released v0.13.0 binary.
 The first library slice exposes action witnesses; the command and guard/write
-transforms are subsequent slices. Conditions, value partitions, case-file
-management, shrinking, random walks, monitoring, and a new release are outside
-this integration's initial scope.
+transforms are subsequent slices. Deterministic seeded random-walk simulation
+(`spock generate --simulate --seed S --traces N --depth D [--weight ACTION=N[/D]]`)
+extends the command to emit concrete model behaviors for conformance replay.
+Conditions, value partitions, case-file management, shrinking, monitoring, and
+a new release remain outside this scope.
 
 ## Motivation
 
