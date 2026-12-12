@@ -1,0 +1,1610 @@
+From b132a8ac91c01702cacb469e607cb12f2483627d Mon Sep 17 00:00:00 2001
+From: birbprophet <24925601+birbprophet@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 00:29:27 +0000
+Subject: [PATCH] feat(generate): port deterministic seeded simulation to
+ v0.16.0
+
+Port the seeded walks from birbprophet/spock@4008838, including rational action weights, safety failures, and replayable JSON. Use the current model loader and JSON diagnostics and test both CPU backends.
+
+Refs leostera/spock#56
+---
+ crates/spock/src/generate.rs          | 126 +++++
+ crates/spock/src/main.rs              |   2 +-
+ crates/spock/tests/generate.rs        | 111 ++++
+ crates/spock_engine/src/lib.rs        |  15 +
+ crates/spock_engine/src/simulate.rs   | 757 ++++++++++++++++++++++++++
+ crates/spock_engine/tests/simulate.rs | 294 ++++++++++
+ crates/spock_report/src/json.rs       |  93 +++-
+ crates/spock_report/src/lib.rs        |  71 +++
+ docs/rfds/RFD0016-test-generation.md  |  19 +-
+ 9 files changed, 1484 insertions(+), 4 deletions(-)
+ create mode 100644 crates/spock_engine/src/simulate.rs
+ create mode 100644 crates/spock_engine/tests/simulate.rs
+
+diff --git a/crates/spock/src/generate.rs b/crates/spock/src/generate.rs
+index 0d9944f..73f67e6 100644
+--- a/crates/spock/src/generate.rs
++++ b/crates/spock/src/generate.rs
+@@ -12,6 +12,8 @@ use spock_engine::{
+     Coverage, Options, State, Status,
+     cover::{Covered, Family},
++    simulate::{ActionWeight, Options as SimulateOptions},
+ };
+ use spock_ir::{ActionId, Program, Span};
++use spock_report::{Sources, json};
+ 
+ #[derive(clap::Args)]
+@@ -34,4 +36,19 @@ pub struct Args {
+     #[arg(long, default_value_t = 10_000)]
+     max_distinct: u64,
++    /// Generate deterministic seeded random-walk traces instead of coverage opportunities.
++    #[arg(long, conflicts_with_all = ["search", "test"])]
++    simulate: bool,
++    /// Deterministic 64-bit PRNG seed for `--simulate`.
++    #[arg(long, value_name = "SEED", default_value_t = 0, requires = "simulate")]
++    seed: u64,
++    /// Number of random-walk traces to generate with `--simulate`.
++    #[arg(long, value_name = "N", default_value = "1", requires = "simulate")]
++    traces: std::num::NonZeroUsize,
++    /// Maximum number of steps after the initial state per simulated trace.
++    #[arg(long, value_name = "N", default_value_t = 20, requires = "simulate")]
++    depth: usize,
++    /// Action weights for `--simulate` (`ACTION=N` or `ACTION=N/D`, comma-separated or repeatable).
++    #[arg(long, value_name = "ACTION=WEIGHT", value_delimiter = ',', requires = "simulate")]
++    weight: Vec<String>,
+     #[arg(long)]
+     json: bool,
+@@ -533,5 +550,114 @@ fn generate(args: &Args) -> Result<Generated, String> {
+ }
+ 
++fn parse_weights(program: &Program, specs: &[String]) -> Result<Vec<ActionWeight>, String> {
++    if specs.is_empty() {
++        return Ok(Vec::new());
++    }
++    let step_names = spock_engine::trace::step_actions(program);
++    let mut out = Vec::with_capacity(specs.len());
++    for entry in specs {
++        let Some((name_part, ratio_part)) = entry.split_once('=') else {
++            return Err(format!("invalid --weight `{entry}`: expected ACTION=N or ACTION=N/D"));
++        };
++        let action_name = name_part.trim();
++        let ratio = ratio_part.trim();
++        if action_name.is_empty() || ratio.is_empty() {
++            return Err(format!("invalid --weight `{entry}`: expected ACTION=N or ACTION=N/D"));
++        }
++        let (numerator, denominator) = match ratio.split_once('/') {
++            Some((n, d)) => {
++                let num: u32 = n
++                    .trim()
++                    .parse()
++                    .map_err(|_| format!("invalid weight numerator in `{entry}`"))?;
++                let den: u32 = d
++                    .trim()
++                    .parse()
++                    .map_err(|_| format!("invalid weight denominator in `{entry}`"))?;
++                (num, den)
++            }
++            None => {
++                let num: u32 =
++                    ratio.parse().map_err(|_| format!("invalid weight value in `{entry}`"))?;
++                (num, 1)
++            }
++        };
++        if numerator == 0 || denominator == 0 {
++            return Err(format!(
++                "invalid --weight `{entry}`: numerator and denominator must be positive"
++            ));
++        }
++        let suffix = format!("::{action_name}");
++        let matches: Vec<ActionId> = program
++            .actions
++            .iter()
++            .enumerate()
++            .filter(|(_, a)| {
++                step_names.contains(&a.name) && (a.name == action_name || a.name.ends_with(&suffix))
++            })
++            .map(|(i, _)| ActionId(i as u32))
++            .collect();
++        let action = match matches.as_slice() {
++            [id] => *id,
++            [] => return Err(format!("unknown step action `{action_name}` in --weight `{entry}`")),
++            _ => {
++                return Err(format!(
++                    "ambiguous action `{action_name}` in --weight `{entry}`; use the qualified name"
++                ));
++            }
++        };
++        out.push(ActionWeight { action, numerator, denominator });
++    }
++    Ok(out)
++}
++
++fn run_simulate(args: &Args) -> ExitCode {
++    let spec = args.spec.as_str();
++    let model = args.model.as_deref();
++    let traces = args.traces.get();
++    let color = !args.json && crate::in_color(&std::io::stderr());
++    let cannot = |message: &str, location: Option<json::Location>, text: &str| {
++        if args.json {
++            println!(
++                "{}",
++                json::simulate_error(spec, model, args.seed, traces, args.depth, message, location)
++            );
++            eprintln!("{}", crate::json_stderr_diagnostic(spec, model, message, text));
++        } else {
++            eprint!("{text}");
++        }
++        ExitCode::from(crate::SPEC_ERROR)
++    };
++    let (source, program) = match crate::load_with_root(spec, model, args.root.as_deref(), color) {
++        Ok(loaded) => loaded,
++        Err(not) => return cannot(&not.message, not.location, &not.text),
++    };
++    let weights = match parse_weights(&program, &args.weight) {
++        Ok(weights) => weights,
++        Err(message) => return cannot(&message, None, &format!("error: {message}\n")),
++    };
++    let options = SimulateOptions { seed: args.seed, traces, depth: args.depth, weights };
++    let report = spock_engine::simulate(&program, &options);
++    let color = crate::in_color(&std::io::stdout());
++    let sources =
++        Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
++    if args.json {
++        let location = match &report.outcome {
++            spock_engine::Outcome::Error { span: Some(span), .. } => {
++                crate::span_location(&sources, *span)
++            }
++            _ => None,
++        };
++        println!("{}", json::simulate_report(spec, &program, &report, location));
++    } else {
++        print!("{}", spock_report::simulate(&sources, &report));
++    }
++    ExitCode::from(report.outcome.exit_code() as u8)
++}
++
+ pub fn run(args: Args) -> ExitCode {
++    if args.simulate {
++        return run_simulate(&args);
++    }
+     match generate(&args) {
+         Ok(generated) => {
+diff --git a/crates/spock/src/main.rs b/crates/spock/src/main.rs
+index 215f86a..895a0c1 100644
+--- a/crates/spock/src/main.rs
++++ b/crates/spock/src/main.rs
+@@ -72,5 +72,5 @@ enum Command {
+     /// Emit TypeScript types for the JSON trace of a model of a `.spock` file.
+     Types(types_cmd::TypesArgs),
+-    /// Discover model-derived test opportunities; search explicitly or select one ID.
++    /// Discover model-derived test opportunities or simulate seeded traces with `--simulate`.
+     Generate(generate::Args),
+     /// Removed: `spock check` runs a suite. Parsed only so that `spock test ..` is a usage
+diff --git a/crates/spock/tests/generate.rs b/crates/spock/tests/generate.rs
+index 6ef495f..411c516 100644
+--- a/crates/spock/tests/generate.rs
++++ b/crates/spock/tests/generate.rs
+@@ -434,2 +434,113 @@ fn generated_inputs_catch_a_wrong_write_and_replay_after_repair() {
+     assert!(caught, "the inputs must expose the injected wrong write");
+ }
++
++#[test]
++fn simulate_generates_deterministic_traces_that_round_trip_through_spock_trace() {
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("counter.spock");
++    std::fs::write(&path, SPEC).unwrap();
++
++    let one = call(
++        &path,
++        &["--model", "base", "--simulate", "--seed", "7", "--traces", "5", "--depth", "4"],
++    );
++    let two = call(
++        &path,
++        &["--model", "base", "--simulate", "--seed", "7", "--traces", "5", "--depth", "4"],
++    );
++    assert!(one.status.success(), "{}", String::from_utf8_lossy(&one.stderr));
++    let v1: Value = serde_json::from_slice(&one.stdout).unwrap();
++    let v2: Value = serde_json::from_slice(&two.stdout).unwrap();
++    assert_eq!(v1["version"], 1);
++    assert_eq!(v1["seed"], 7);
++    assert_eq!(v1["requested_traces"], 5);
++    assert_eq!(v1["depth"], 4);
++    assert_eq!(v1["outcome"]["kind"], "ok");
++    assert_eq!(v1["traces"], v2["traces"]);
++    let traces = v1["traces"].as_array().unwrap();
++    assert_eq!(traces.len(), 5);
++
++    // Every simulated trace's steps read back directly into `spock trace`.
++    for trace in traces {
++        let lines = trace["steps"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .map(Value::to_string)
++            .collect::<Vec<_>>()
++            .join("\n");
++        let trace_file = dir.path().join("sim.jsonl");
++        std::fs::write(&trace_file, format!("{lines}\n")).unwrap();
++        let checked = Command::new(env!("CARGO_BIN_EXE_spock"))
++            .args(["trace", "--model", "base", "--json"])
++            .arg(&path)
++            .arg(&trace_file)
++            .output()
++            .unwrap();
++        assert_eq!(checked.status.code(), Some(0), "{}", String::from_utf8_lossy(&checked.stderr));
++    }
++
++    // Human-readable output works without --json.
++    let human = Command::new(env!("CARGO_BIN_EXE_spock"))
++        .args(["generate"])
++        .arg(&path)
++        .args(["--model", "base", "--simulate", "--seed", "7", "--traces", "3", "--depth", "2"])
++        .env("NO_COLOR", "1")
++        .output()
++        .unwrap();
++    assert!(human.status.success(), "{}", String::from_utf8_lossy(&human.stderr));
++    let stdout = String::from_utf8_lossy(&human.stdout);
++    assert!(stdout.contains("base: ok, simulated 3 traces (seed 7, max 2 steps"), "{stdout}");
++
++    // Weight parsing and conflict checks.
++    let weighted = call(
++        &path,
++        &[
++            "--model",
++            "base",
++            "--simulate",
++            "--seed",
++            "7",
++            "--traces",
++            "2",
++            "--depth",
++            "3",
++            "--weight",
++            "step=1/4",
++        ],
++    );
++    assert!(weighted.status.success(), "{}", String::from_utf8_lossy(&weighted.stderr));
++
++    let bad_weight = call(&path, &["--model", "base", "--simulate", "--weight", "missing=1/2"]);
++    assert_eq!(bad_weight.status.code(), Some(150));
++    let failure: Value = serde_json::from_slice(&bad_weight.stdout).unwrap();
++    let diagnostic: Value = serde_json::from_slice(&bad_weight.stderr).unwrap();
++    assert_eq!(failure["outcome"]["kind"], "error");
++    assert_eq!(diagnostic["kind"], "diagnostic");
++    assert_eq!(diagnostic["message"], failure["outcome"]["message"]);
++
++    let empty = call(&path, &["--model", "base", "--simulate", "--traces", "0"]);
++    assert_eq!(empty.status.code(), Some(2));
++
++    let conflict = call(&path, &["--model", "base", "--simulate", "--search"]);
++    assert_eq!(conflict.status.code(), Some(2));
++}
++
++#[test]
++fn simulate_reports_invariant_violations_with_exit_12() {
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("broken.spock");
++    let text =
++        SPEC.replace("deadlock = false; }", "deadlock = false; invariants = [State::low]; }");
++    std::fs::write(&path, text).unwrap();
++
++    let failed = call(
++        &path,
++        &["--model", "base", "--simulate", "--seed", "1", "--traces", "3", "--depth", "5"],
++    );
++    assert_eq!(failed.status.code(), Some(12), "{}", String::from_utf8_lossy(&failed.stderr));
++    let v: Value = serde_json::from_slice(&failed.stdout).unwrap();
++    assert_eq!(v["outcome"]["kind"], "invariant");
++    assert_eq!(v["outcome"]["name"], "State::low");
++    assert_eq!(v["trace"].as_array().unwrap().len(), 3);
++}
+diff --git a/crates/spock_engine/src/lib.rs b/crates/spock_engine/src/lib.rs
+index 72fb61c..8b7257d 100644
+--- a/crates/spock_engine/src/lib.rs
++++ b/crates/spock_engine/src/lib.rs
+@@ -26,4 +26,5 @@ pub mod requires;
+ pub(crate) mod rt;
+ pub(crate) mod search;
++pub mod simulate;
+ pub(crate) mod split;
+ pub(crate) mod symmetry;
+@@ -132,4 +133,18 @@ pub fn validate_on(
+ }
+ 
++/// Generates deterministic seeded random-walk traces of `program`'s model (RFD0016).
++pub fn simulate(program: &spock_ir::Program, options: &simulate::Options) -> simulate::Report {
++    simulate_on(program, options, Backend::default())
++}
++
++/// [`simulate`], with the code run by `backend`.
++pub fn simulate_on(
++    program: &spock_ir::Program,
++    options: &simulate::Options,
++    backend: Backend,
++) -> simulate::Report {
++    crate::simulate::simulate(program, options, backend)
++}
++
+ #[cfg(test)]
+ mod backend_tests {
+diff --git a/crates/spock_engine/src/simulate.rs b/crates/spock_engine/src/simulate.rs
+new file mode 100644
+index 0000000..b96b8da
+--- /dev/null
++++ b/crates/spock_engine/src/simulate.rs
+@@ -0,0 +1,757 @@
++//! Deterministic seeded random-walk trace generation (RFD0016).
++//!
++//! Runs a compiled model forward from concrete initial states for a requested number of traces
++//! and step depth, choosing among valid successors with a fixed 64-bit PRNG seeded by
++//! [`Options::seed`]. Both native machine code and the VM backend emit identical traces for the
++//! same seed and options.
++
++use std::time::Duration;
++
++use rustc_hash::FxHashSet;
++use serde::{Deserialize, Serialize};
++use spock_ir::{Action, ActionId, Local, Program, Span};
++
++use crate::{
++    Backend,
++    clock::Instant,
++    code::{Arg, Compiled, Fields, Site, Src},
++    compile::compile,
++    properties,
++    report::{Ending, Outcome, State, Value, decode, decode_fields, decode_overflowing},
++    rt::Heap,
++    search::{failing, panic_message},
++    store::{FIRST_LOG2, Store},
++    threads,
++    vm::Vm,
++    word::Word,
++};
++
++/// Positive rational weight (`numerator / denominator`) steering how often an action is chosen
++/// relative to unweighted actions (whose default weight is `1 / 1`).
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++pub struct ActionWeight {
++    pub action: ActionId,
++    pub numerator: u32,
++    pub denominator: u32,
++}
++
++/// How to generate deterministic seeded random-walk traces of a model.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct Options {
++    /// Deterministic 64-bit PRNG seed.
++    pub seed: u64,
++    /// Number of traces to generate.
++    pub traces: usize,
++    /// Maximum number of steps after the initial state per trace.
++    pub depth: usize,
++    /// Optional per-action weights (unlisted actions default to `1 / 1`).
++    #[serde(default)]
++    pub weights: Vec<ActionWeight>,
++}
++
++impl Default for Options {
++    fn default() -> Self {
++        Self { seed: 0, traces: 1, depth: 20, weights: Vec::new() }
++    }
++}
++
++/// One simulated concrete behavior of the model.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct SimulatedTrace {
++    pub index: usize,
++    pub steps: Vec<State>,
++}
++
++/// What seeded random-walk simulation found.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct Report {
++    pub seed: u64,
++    pub requested_traces: usize,
++    pub depth: usize,
++    pub generated: u64,
++    pub elapsed: Duration,
++    pub outcome: Outcome,
++    pub unchecked: Vec<String>,
++    pub traces: Vec<SimulatedTrace>,
++}
++
++/// Deterministic Xoshiro256** PRNG seeded via SplitMix64 (identical on 32-bit and 64-bit targets).
++struct Rng([u64; 4]);
++
++impl Rng {
++    fn new(mut seed: u64) -> Self {
++        let mut next_splitmix = || {
++            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
++            let mut z = seed;
++            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
++            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
++            z ^ (z >> 31)
++        };
++        Self([next_splitmix(), next_splitmix(), next_splitmix(), next_splitmix()])
++    }
++
++    fn next_u64(&mut self) -> u64 {
++        let result = self.0[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);
++        let t = self.0[1] << 17;
++        self.0[2] ^= self.0[0];
++        self.0[3] ^= self.0[1];
++        self.0[1] ^= self.0[2];
++        self.0[0] ^= self.0[3];
++        self.0[2] ^= t;
++        self.0[3] = self.0[3].rotate_left(45);
++        result
++    }
++
++    /// Unbiased uniform integer in `0..bound` (caller guarantees `bound > 0`).
++    fn next_below(&mut self, bound: u64) -> u64 {
++        let threshold = bound.wrapping_neg() % bound;
++        loop {
++            let value = self.next_u64();
++            if value >= threshold {
++                return value % bound;
++            }
++        }
++    }
++
++    /// Unbiased uniform integer in `0..bound` (caller guarantees `bound > 0`).
++    fn next_below_u128(&mut self, bound: u128) -> u128 {
++        if let Ok(small) = u64::try_from(bound) {
++            return u128::from(self.next_below(small));
++        }
++        let threshold = bound.wrapping_neg() % bound;
++        loop {
++            let value = (u128::from(self.next_u64()) << 64) | u128::from(self.next_u64());
++            if value >= threshold {
++                return value % bound;
++            }
++        }
++    }
++}
++
++/// Runs seeded random-walk simulation on `program` using `backend`.
++pub(crate) fn simulate(program: &Program, options: &Options, backend: Backend) -> Report {
++    let started = Instant::now();
++    let joined = threads::on_big_stack(|| run(program, options, started, backend));
++    joined.unwrap_or_else(|panic| {
++        let message = panic_message(&*panic);
++        finish_report(
++            options,
++            started,
++            0,
++            Vec::new(),
++            Vec::new(),
++            Outcome::Error { message, span: None, trace: Vec::new() },
++        )
++    })
++}
++
++fn finish_report(
++    options: &Options,
++    started: Instant,
++    generated: u64,
++    unchecked: Vec<String>,
++    traces: Vec<SimulatedTrace>,
++    outcome: Outcome,
++) -> Report {
++    Report {
++        seed: options.seed,
++        requested_traces: options.traces,
++        depth: options.depth,
++        generated,
++        elapsed: started.elapsed(),
++        outcome,
++        unchecked,
++        traces,
++    }
++}
++
++fn err_outcome(message: String, span: Option<Span>, trace: Vec<State>) -> Outcome {
++    Outcome::Error { message, span, trace }
++}
++
++fn grow(store: &Store) {
++    while store.len() * 2 > store.capacity() {
++        let log2 = store.capacity().trailing_zeros() + 1;
++        // SAFETY: simulation runs on one thread, which isn't using the store.
++        unsafe { store.grow(log2, 1) };
++    }
++}
++
++fn gcd(mut a: u64, mut b: u64) -> u64 {
++    while b != 0 {
++        let r = a % b;
++        a = b;
++        b = r;
++    }
++    a
++}
++
++fn resolve_weights(
++    program: &Program,
++    compiled: &Compiled,
++    weights: &[ActionWeight],
++) -> Result<Option<Vec<u64>>, String> {
++    if weights.is_empty() {
++        return Ok(None);
++    }
++    let mut is_step = vec![false; program.actions.len()];
++    for site in &compiled.code.sites {
++        is_step[site.action as usize] = true;
++    }
++    let mut seen = vec![false; program.actions.len()];
++    let mut lcm_den = 1u64;
++    for w in weights {
++        let idx = w.action.index();
++        let Some(action) = program.actions.get(idx) else {
++            return Err("weight references an action the spec lacks".into());
++        };
++        if !is_step[idx] {
++            return Err(format!(
++                "weight lists {}, which names no step of next: spock names a step by the \
++                 innermost action it calls on `self` in tail position",
++                action.name
++            ));
++        }
++        if w.numerator == 0 || w.denominator == 0 {
++            return Err(format!(
++                "weight for {} must have positive numerator and denominator",
++                action.name
++            ));
++        }
++        if seen[idx] {
++            return Err(format!("duplicate weight for {}", action.name));
++        }
++        seen[idx] = true;
++        let den = u64::from(w.denominator);
++        let g = gcd(lcm_den, den);
++        lcm_den = (lcm_den / g)
++            .checked_mul(den)
++            .ok_or_else(|| "action weight denominators overflowed u64".to_owned())?;
++    }
++    let mut table = vec![lcm_den; program.actions.len()];
++    for w in weights {
++        let scale = lcm_den / u64::from(w.denominator);
++        let scaled = u64::from(w.numerator)
++            .checked_mul(scale)
++            .ok_or_else(|| "scaled action weight overflowed u64".to_owned())?;
++        table[w.action.index()] = scaled;
++    }
++    Ok(Some(table))
++}
++
++fn params(action: &Action) -> &[Local] {
++    let skip = usize::from(action.locals.first().is_some_and(|l| l.name == "self"));
++    &action.locals[skip..action.params as usize]
++}
++
++fn push_args_of(site: &Site, regs: &[Word], out: &mut Vec<Word>) {
++    out.extend(site.args.iter().map(|arg| match arg {
++        Arg::Reg(reg) => regs[*reg as usize],
++        Arg::Cur | Arg::Next => Word::ABSENT,
++    }));
++}
++
++struct Candidate {
++    site: u32,
++    slots_start: usize,
++    args_start: usize,
++    args_len: usize,
++    overflow: Option<Vec<Option<Word>>>,
++    weight: u64,
++}
++
++#[derive(Default)]
++struct Scratch {
++    cands: Vec<Candidate>,
++    slots: Vec<Word>,
++    args: Vec<Word>,
++}
++
++impl Scratch {
++    fn clear(&mut self) {
++        self.cands.clear();
++        self.slots.clear();
++        self.args.clear();
++    }
++}
++
++struct Simulator<'a, 's> {
++    program: &'a Program,
++    compiled: &'a Compiled,
++    store: &'s Store,
++    weights: Option<Vec<u64>>,
++    generated: u64,
++}
++
++impl<'s> Simulator<'_, 's> {
++    fn decode_args(
++        &self,
++        site: &Site,
++        words: &[Word],
++        cur: &[Word],
++        next: &[Word],
++        overflow: Option<&[Option<Word>]>,
++    ) -> Vec<Value> {
++        let layout = &self.compiled.code.layout;
++        let action_params = params(&self.program.actions[site.action as usize]);
++        site.args
++            .iter()
++            .zip(words)
++            .zip(action_params)
++            .map(|((arg, w), param)| match arg {
++                Arg::Reg(_) => decode(self.program, self.store, *w, param.ty),
++                Arg::Cur => Value::Struct(
++                    self.program.state,
++                    decode_fields(self.program, layout, self.store, cur),
++                ),
++                Arg::Next => {
++                    let fields = match overflow {
++                        Some(o) => decode_overflowing(self.program, layout, self.store, next, o),
++                        None => decode_fields(self.program, layout, self.store, next),
++                    };
++                    Value::Struct(self.program.state, fields)
++                }
++            })
++            .collect()
++    }
++
++    fn check_assumptions(&self, checks: &mut Vm<'_, 's>, heap: &mut Heap<'s>) -> Option<Outcome> {
++        for assumption in &self.compiled.assumptions {
++            match checks.holds(heap, &assumption.entry, &[], None) {
++                Ok(true) => {}
++                Ok(false) => {
++                    return Some(Outcome::AssumptionViolated { name: assumption.name.clone() });
++                }
++                Err(err) => {
++                    let message = format!("evaluating {}: {}", assumption.name, err.message);
++                    return Some(err_outcome(message, err.span, Vec::new()));
++                }
++            }
++        }
++        None
++    }
++
++    fn collect_initial(
++        &mut self,
++        vm: &mut Vm<'_, 's>,
++        checks: &mut Vm<'_, 's>,
++        heap: &mut Heap<'s>,
++    ) -> Result<Vec<Vec<Word>>, Outcome> {
++        let mut init_states: Vec<Vec<Word>> = Vec::new();
++        let mut seen = FxHashSet::<Box<[Word]>>::default();
++        let mut violation: Option<Outcome> = None;
++        let layout = &self.compiled.code.layout;
++        grow(self.store);
++        let init_run = vm.run(heap, &self.compiled.init, &[], &mut |heap, state, emitted| {
++            self.generated += 1;
++            let in_model = match emitted.overflow {
++                Some(overflow) => checks
++                    .with_overflow(Src::Cur, overflow, |vm| {
++                        failing(vm, heap, &self.compiled.constraints, state, None, Fields::ALL)
++                    })?
++                    .is_none(),
++                None => {
++                    failing(checks, heap, &self.compiled.constraints, state, None, Fields::ALL)?
++                        .is_none()
++                }
++            };
++            if !in_model {
++                return Ok(true);
++            }
++            if let Some(overflow) = emitted.overflow {
++                let name = self
++                    .compiled
++                    .types
++                    .overflowing(heap.store, state, overflow)
++                    .unwrap_or("State")
++                    .to_owned();
++                let fields = decode_overflowing(self.program, layout, heap.store, state, overflow);
++                violation = Some(Outcome::InvariantViolated {
++                    name,
++                    trace: vec![State { action: None, args: Vec::new(), fields }],
++                });
++                return Ok(false);
++            }
++            if seen.contains(state) {
++                return Ok(true);
++            }
++            if let Some(outcome) = self.check_initial_state(checks, heap, state)? {
++                violation = Some(outcome);
++                return Ok(false);
++            }
++            seen.insert(Box::<[Word]>::from(state));
++            init_states.push(state.to_vec());
++            Ok(true)
++        });
++        if let Err(err) = init_run {
++            let message = format!("computing the initial states: {}", err.message);
++            return Err(err_outcome(message, err.span, Vec::new()));
++        }
++        if let Some(outcome) = violation {
++            return Err(outcome);
++        }
++        Ok(init_states)
++    }
++
++    fn check_initial_state(
++        &self,
++        checks: &mut Vm<'_, 's>,
++        heap: &mut Heap<'s>,
++        state: &[Word],
++    ) -> Result<Option<Outcome>, crate::rt::Error> {
++        let layout = &self.compiled.code.layout;
++        let init_trace = |store: &Store| {
++            vec![State {
++                action: None,
++                args: Vec::new(),
++                fields: decode_fields(self.program, layout, store, state),
++            }]
++        };
++        if let Some(name) = self.compiled.types.failing(heap.store, state, None) {
++            return Ok(Some(Outcome::InvariantViolated {
++                name: name.to_owned(),
++                trace: init_trace(heap.store),
++            }));
++        }
++        if let Some(name) =
++            failing(checks, heap, &self.compiled.invariants, state, None, Fields::ALL)?
++        {
++            return Ok(Some(Outcome::InvariantViolated { name, trace: init_trace(heap.store) }));
++        }
++        if let Some(name) = failing(checks, heap, &self.compiled.initial, state, None, Fields::ALL)?
++        {
++            return Ok(Some(Outcome::TemporalViolated {
++                name,
++                trace: init_trace(heap.store),
++                ending: Ending::Prefix,
++            }));
++        }
++        Ok(None)
++    }
++
++    fn collect_candidates(
++        &mut self,
++        vm: &mut Vm<'_, 's>,
++        checks: &mut Vm<'_, 's>,
++        heap: &mut Heap<'s>,
++        cur: &[Word],
++        scratch: &mut Scratch,
++    ) -> Result<u64, crate::rt::Error> {
++        scratch.clear();
++        let mut raw_count = 0u64;
++        vm.run(heap, &self.compiled.next, cur, &mut |heap, succ, emitted| {
++            self.generated += 1;
++            raw_count += 1;
++            let in_model = self.step_allowed(checks, heap, cur, succ, emitted.overflow)?;
++            if !in_model {
++                return Ok(true);
++            }
++            let site = &self.compiled.code.sites[emitted.site as usize];
++            let weight = self.weights.as_ref().map_or(1, |table| table[site.action as usize]);
++            let slots_start = scratch.slots.len();
++            scratch.slots.extend_from_slice(succ);
++            let args_start = scratch.args.len();
++            push_args_of(site, emitted.regs, &mut scratch.args);
++            let args_len = scratch.args.len() - args_start;
++            scratch.cands.push(Candidate {
++                site: emitted.site,
++                slots_start,
++                args_start,
++                args_len,
++                overflow: emitted.overflow.map(|o| o.to_vec()),
++                weight,
++            });
++            Ok(true)
++        })?;
++        Ok(raw_count)
++    }
++
++    fn step_allowed(
++        &self,
++        checks: &mut Vm<'_, 's>,
++        heap: &mut Heap<'s>,
++        cur: &[Word],
++        succ: &[Word],
++        overflow: Option<&[Option<Word>]>,
++    ) -> Result<bool, crate::rt::Error> {
++        if let Some(overflow) = overflow {
++            let state_ok = checks
++                .with_overflow(Src::Cur, overflow, |vm| {
++                    failing(vm, heap, &self.compiled.constraints, succ, None, Fields::ALL)
++                })?
++                .is_none();
++            if !state_ok {
++                return Ok(false);
++            }
++            return Ok(checks
++                .with_overflow(Src::Next, overflow, |vm| {
++                    failing(vm, heap, &self.compiled.step_constraints, cur, Some(succ), Fields::ALL)
++                })?
++                .is_none());
++        }
++        let changed = if self.compiled.constraints.is_empty() {
++            Fields::ALL
++        } else {
++            self.compiled.code.layout.changed(cur, succ)
++        };
++        if failing(checks, heap, &self.compiled.constraints, succ, None, changed)?.is_some() {
++            return Ok(false);
++        }
++        Ok(failing(checks, heap, &self.compiled.step_constraints, cur, Some(succ), Fields::ALL)?
++            .is_none())
++    }
++
++    fn choose_index(&self, rng: &mut Rng, cands: &[Candidate]) -> usize {
++        if self.weights.is_none() {
++            return rng.next_below(cands.len() as u64) as usize;
++        }
++        let total: u128 = cands.iter().map(|c| u128::from(c.weight)).sum();
++        let target = rng.next_below_u128(total);
++        let mut acc = 0u128;
++        for (i, c) in cands.iter().enumerate() {
++            acc += u128::from(c.weight);
++            if target < acc {
++                return i;
++            }
++        }
++        cands.len() - 1
++    }
++
++    fn check_deadlock(
++        &self,
++        checks: &mut Vm<'_, 's>,
++        heap: &mut Heap<'s>,
++        cur: &[Word],
++        steps: &mut Vec<State>,
++    ) -> Option<Outcome> {
++        if !self.compiled.deadlock {
++            return None;
++        }
++        let Some(terminal) = &self.compiled.terminal else {
++            return Some(Outcome::Deadlock { trace: std::mem::take(steps) });
++        };
++        match checks.holds(heap, &terminal.entry, cur, None).map_err(|e| e.context(&terminal.name))
++        {
++            Ok(true) => None,
++            Ok(false) => Some(Outcome::Deadlock { trace: std::mem::take(steps) }),
++            Err(err) => Some(err_outcome(err.message, err.span, std::mem::take(steps))),
++        }
++    }
++
++    fn apply_chosen(
++        &self,
++        checks: &mut Vm<'_, 's>,
++        heap: &mut Heap<'s>,
++        cur: &mut [Word],
++        chosen: &Candidate,
++        scratch: &Scratch,
++        steps: &mut Vec<State>,
++    ) -> Option<Outcome> {
++        let layout = &self.compiled.code.layout;
++        let vars = self.compiled.vars;
++        let succ = &scratch.slots[chosen.slots_start..chosen.slots_start + vars];
++        let arg_words = &scratch.args[chosen.args_start..chosen.args_start + chosen.args_len];
++        let site = &self.compiled.code.sites[chosen.site as usize];
++        let action = Some(ActionId(site.action));
++
++        if let Some(overflow) = &chosen.overflow {
++            let name = self
++                .compiled
++                .types
++                .overflowing(self.store, succ, overflow)
++                .unwrap_or("State")
++                .to_owned();
++            let fields = decode_overflowing(self.program, layout, self.store, succ, overflow);
++            let args = self.decode_args(site, arg_words, cur, succ, Some(overflow));
++            steps.push(State { action, args, fields });
++            return Some(Outcome::InvariantViolated { name, trace: std::mem::take(steps) });
++        }
++
++        let args = self.decode_args(site, arg_words, cur, succ, None);
++        let fields = decode_fields(self.program, layout, self.store, succ);
++        steps.push(State { action, args, fields });
++
++        if let Some(name) = self.compiled.types.failing(self.store, succ, Some(cur)) {
++            return Some(Outcome::InvariantViolated {
++                name: name.to_owned(),
++                trace: std::mem::take(steps),
++            });
++        }
++        if !self.compiled.invariants.is_empty() {
++            let changed = layout.changed(cur, succ);
++            match failing(checks, heap, &self.compiled.invariants, succ, None, changed) {
++                Ok(Some(name)) => {
++                    return Some(Outcome::InvariantViolated { name, trace: std::mem::take(steps) });
++                }
++                Err(err) => {
++                    return Some(err_outcome(err.message, err.span, std::mem::take(steps)));
++                }
++                Ok(None) => {}
++            }
++        }
++        if !self.compiled.step_properties.is_empty() && succ != cur {
++            match failing(
++                checks,
++                heap,
++                &self.compiled.step_properties,
++                cur,
++                Some(succ),
++                Fields::ALL,
++            ) {
++                Ok(Some(name)) => {
++                    return Some(Outcome::PropertyViolated { name, trace: std::mem::take(steps) });
++                }
++                Err(err) => {
++                    return Some(err_outcome(err.message, err.span, std::mem::take(steps)));
++                }
++                Ok(None) => {}
++            }
++        }
++        cur.copy_from_slice(succ);
++        None
++    }
++}
++
++fn run(program: &Program, options: &Options, started: Instant, backend: Backend) -> Report {
++    let all_props: Vec<String> = program.model.properties.iter().map(|p| p.name.clone()).collect();
++    match program.probability_model() {
++        Ok(false) => {}
++        Ok(true) => {
++            let outcome = err_outcome(
++                "simulation does not support random models; run `spock check` instead".into(),
++                Some(program.model.span),
++                Vec::new(),
++            );
++            return finish_report(options, started, 0, all_props, Vec::new(), outcome);
++        }
++        Err(message) => {
++            let outcome = err_outcome(message, Some(program.model.span), Vec::new());
++            return finish_report(options, started, 0, all_props, Vec::new(), outcome);
++        }
++    }
++    let lowered = match properties::lower(program) {
++        Ok(lowered) => lowered,
++        Err(err) => {
++            let outcome = err_outcome(err.message, err.span, Vec::new());
++            return finish_report(options, started, 0, all_props, Vec::new(), outcome);
++        }
++    };
++    let unchecked = lowered.unchecked;
++    let (program, initial) = (lowered.program.into_owned(), lowered.initial);
++    let store = match Store::try_new(FIRST_LOG2, 1) {
++        Ok(store) => store,
++        Err(no) => {
++            let outcome = err_outcome(no.to_string(), None, Vec::new());
++            return finish_report(options, started, 0, unchecked, Vec::new(), outcome);
++        }
++    };
++    let mut heap = Heap::new(store.writer(0));
++    let compiled = match compile(&program, &initial, &[], &mut heap, backend) {
++        Ok(compiled) => compiled,
++        Err(err) => {
++            let outcome = err_outcome(err.message, err.span, Vec::new());
++            return finish_report(options, started, 0, unchecked, Vec::new(), outcome);
++        }
++    };
++    let weights = match resolve_weights(&program, &compiled, &options.weights) {
++        Ok(weights) => weights,
++        Err(message) => {
++            let outcome = err_outcome(message, Some(program.model.span), Vec::new());
++            return finish_report(options, started, 0, unchecked, Vec::new(), outcome);
++        }
++    };
++    let mut vm = Vm::new(&compiled.code, compiled.vars);
++    let mut checks = Vm::new(&compiled.code, compiled.vars);
++    let mut sim =
++        Simulator { program: &program, compiled: &compiled, store: &store, weights, generated: 0 };
++
++    if let Some(outcome) = sim.check_assumptions(&mut checks, &mut heap) {
++        return finish_report(options, started, 0, unchecked, Vec::new(), outcome);
++    }
++    let init_states = match sim.collect_initial(&mut vm, &mut checks, &mut heap) {
++        Ok(states) => states,
++        Err(outcome) => {
++            return finish_report(options, started, sim.generated, unchecked, Vec::new(), outcome);
++        }
++    };
++    if options.traces == 0 {
++        return finish_report(options, started, sim.generated, unchecked, Vec::new(), Outcome::Ok);
++    }
++    if init_states.is_empty() {
++        let outcome = err_outcome(
++            "the model has no initial states".into(),
++            Some(program.model.span),
++            Vec::new(),
++        );
++        return finish_report(options, started, sim.generated, unchecked, Vec::new(), outcome);
++    }
++
++    let mut rng = Rng::new(options.seed);
++    let mut traces = Vec::new();
++    let mut cur = vec![Word::FALSE; compiled.vars];
++    let mut scratch = Scratch::default();
++    let layout = &compiled.code.layout;
++
++    for index in 0..options.traces {
++        let pick = rng.next_below(init_states.len() as u64) as usize;
++        cur.copy_from_slice(&init_states[pick]);
++        let mut steps = Vec::new();
++        steps.push(State {
++            action: None,
++            args: Vec::new(),
++            fields: decode_fields(&program, layout, &store, &cur),
++        });
++
++        for _ in 0..options.depth {
++            grow(&store);
++            let raw_count =
++                match sim.collect_candidates(&mut vm, &mut checks, &mut heap, &cur, &mut scratch) {
++                    Ok(n) => n,
++                    Err(err) => {
++                        let message =
++                            format!("computing the successors of a state: {}", err.message);
++                        let outcome = err_outcome(message, err.span, steps);
++                        return finish_report(
++                            options,
++                            started,
++                            sim.generated,
++                            unchecked,
++                            traces,
++                            outcome,
++                        );
++                    }
++                };
++            if raw_count == 0 {
++                if let Some(outcome) = sim.check_deadlock(&mut checks, &mut heap, &cur, &mut steps)
++                {
++                    return finish_report(
++                        options,
++                        started,
++                        sim.generated,
++                        unchecked,
++                        traces,
++                        outcome,
++                    );
++                }
++                break;
++            }
++            if scratch.cands.is_empty() {
++                break;
++            }
++            let chosen_idx = sim.choose_index(&mut rng, &scratch.cands);
++            if let Some(outcome) = sim.apply_chosen(
++                &mut checks,
++                &mut heap,
++                &mut cur,
++                &scratch.cands[chosen_idx],
++                &scratch,
++                &mut steps,
++            ) {
++                return finish_report(options, started, sim.generated, unchecked, traces, outcome);
++            }
++        }
++        traces.push(SimulatedTrace { index, steps });
++    }
++
++    finish_report(options, started, sim.generated, unchecked, traces, Outcome::Ok)
++}
+diff --git a/crates/spock_engine/tests/simulate.rs b/crates/spock_engine/tests/simulate.rs
+new file mode 100644
+index 0000000..604f883
+--- /dev/null
++++ b/crates/spock_engine/tests/simulate.rs
+@@ -0,0 +1,294 @@
++//! Deterministic seeded random-walk simulation (RFD0016): determinism, seed diversity,
++//! MachineCode vs VM parity, round-trip validation with `spock_engine::validate`, action
++//! weighting, constraints, deadlocks, terminals, invariants, and step properties.
++
++mod common;
++
++use common::load;
++use spock_engine::{
++    Backend, Outcome, Value, simulate,
++    simulate::{ActionWeight, Options},
++    simulate_on,
++    trace::{Options as TraceOptions, Outcome as TraceOutcome},
++    validate,
++};
++use spock_ir::{ActionId, Event, Program, Seen, Trace};
++
++const PROTOCOL: &str = r#"
++type Node;
++
++struct State {
++    count: 0..=8,
++    owner: Option<Node>,
++    resets: 0..=8,
++}
++
++impl State {
++    action init() -> State {
++        State { count: 0, owner: None, resets: 0 }
++    }
++
++    action claim(self, n: Node) -> State {
++        require self.owner == None;
++        Self { ..self, owner: Some(n) }
++    }
++
++    action bump(self) -> State {
++        require self.owner != None && self.count < 8;
++        Self { ..self, count: self.count + 1 }
++    }
++
++    action release(self) -> State {
++        require self.owner != None;
++        Self { ..self, owner: None }
++    }
++
++    action reset(self) -> State {
++        require self.resets < 8;
++        Self { count: 0, owner: None, resets: self.resets + 1 }
++    }
++
++    action next(self) -> State {
++        any {
++            any n: Node { self.claim(n) },
++            self.bump(),
++            self.release(),
++            self.reset(),
++        }
++    }
++
++    fn bounded(self) -> Bool {
++        self.count <= 8 && self.resets <= 8
++    }
++}
++
++model safe {
++    type Node = {a, b};
++    init = State::init;
++    next = State::next;
++    invariants = [State::bounded];
++    deadlock = false;
++}
++"#;
++
++fn action_id(program: &Program, name: &str) -> ActionId {
++    let idx = program
++        .actions
++        .iter()
++        .position(|a| a.name == name)
++        .unwrap_or_else(|| panic!("missing action {name}"));
++    ActionId(idx as u32)
++}
++
++fn to_trace(steps: &[spock_engine::State]) -> Trace {
++    let events = steps
++        .iter()
++        .enumerate()
++        .map(|(i, s)| Event {
++            action: s.action.map(|id| (id, s.args.iter().cloned().map(Seen::Is).collect())),
++            state: Seen::Fields(s.fields.iter().cloned().map(Seen::Is).collect()),
++            line: (i + 1) as u32,
++        })
++        .collect();
++    Trace { events }
++}
++
++#[test]
++fn seeded_walks_are_deterministic_and_equal_across_backends() {
++    let program = load(PROTOCOL, "safe");
++    let opts = Options { seed: 42, traces: 40, depth: 12, weights: Vec::new() };
++    let mc1 = simulate_on(&program, &opts, Backend::MachineCode);
++    let mc2 = simulate_on(&program, &opts, Backend::MachineCode);
++    let vm = simulate_on(&program, &opts, Backend::Vm);
++
++    assert_eq!(mc1.outcome, Outcome::Ok);
++    assert_eq!(mc1.traces.len(), 40);
++    assert_eq!(mc1.traces, mc2.traces, "same seed must emit identical traces");
++    assert_eq!(mc1.traces, vm.traces, "MachineCode and VM must emit identical traces");
++
++    let other = simulate(&program, &Options { seed: 43, ..opts });
++    assert_eq!(other.outcome, Outcome::Ok);
++    assert_ne!(mc1.traces, other.traces, "different seeds must diverge");
++}
++
++#[test]
++fn thousand_simulated_traces_round_trip_through_trace_validator() {
++    let program = load(PROTOCOL, "safe");
++    let opts = Options { seed: 7, traces: 1_000, depth: 15, weights: Vec::new() };
++    let report = simulate(&program, &opts);
++    assert_eq!(report.outcome, Outcome::Ok);
++    assert_eq!(report.traces.len(), 1_000);
++    for (idx, sim_trace) in report.traces.iter().enumerate() {
++        assert_eq!(sim_trace.index, idx);
++        assert!(sim_trace.steps.len() <= 16);
++        assert!(sim_trace.steps[0].action.is_none());
++        let trace = to_trace(&sim_trace.steps);
++        let checked = validate(&program, &trace, &TraceOptions::default());
++        assert!(
++            matches!(checked.outcome, TraceOutcome::Matches { .. }),
++            "simulated trace {idx} failed validation: {checked:?}"
++        );
++    }
++}
++
++#[test]
++fn action_weights_steer_selection_deterministically_and_validate_inputs() {
++    let program = load(PROTOCOL, "safe");
++    let reset = action_id(&program, "State::reset");
++    let count_resets = |report: &spock_engine::simulate::Report| -> usize {
++        report.traces.iter().flat_map(|t| &t.steps).filter(|s| s.action == Some(reset)).count()
++    };
++
++    let unweighted =
++        simulate(&program, &Options { seed: 99, traces: 200, depth: 12, weights: Vec::new() });
++    let downweighted = simulate(
++        &program,
++        &Options {
++            seed: 99,
++            traces: 200,
++            depth: 12,
++            weights: vec![ActionWeight { action: reset, numerator: 1, denominator: 8 }],
++        },
++    );
++    let vm_downweighted = simulate_on(
++        &program,
++        &Options {
++            seed: 99,
++            traces: 200,
++            depth: 12,
++            weights: vec![ActionWeight { action: reset, numerator: 1, denominator: 8 }],
++        },
++        Backend::Vm,
++    );
++
++    assert_eq!(unweighted.outcome, Outcome::Ok);
++    assert_eq!(downweighted.outcome, Outcome::Ok);
++    assert_eq!(downweighted.traces, vm_downweighted.traces);
++    let base_resets = count_resets(&unweighted);
++    let steered_resets = count_resets(&downweighted);
++    assert!(
++        steered_resets * 3 < base_resets,
++        "expected 1/8 weight to reduce resets significantly (base={base_resets}, steered={steered_resets})"
++    );
++
++    // Invalid weights are rejected cleanly.
++    let zero_num = simulate(
++        &program,
++        &Options {
++            weights: vec![ActionWeight { action: reset, numerator: 0, denominator: 1 }],
++            ..Options::default()
++        },
++    );
++    assert!(matches!(zero_num.outcome, Outcome::Error { .. }), "{zero_num:?}");
++
++    let dup = simulate(
++        &program,
++        &Options {
++            weights: vec![
++                ActionWeight { action: reset, numerator: 1, denominator: 2 },
++                ActionWeight { action: reset, numerator: 1, denominator: 4 },
++            ],
++            ..Options::default()
++        },
++    );
++    assert!(matches!(dup.outcome, Outcome::Error { .. }), "{dup:?}");
++}
++
++#[test]
++fn handles_terminating_models_deadlocks_constraints_invariants_and_depth_zero() {
++    let spec = r#"
++struct State { x: 0..=4 }
++impl State {
++    action init() -> State { State { x: 0 } }
++    action inc(self) -> State {
++        require self.x < 3;
++        Self { x: self.x + 1 }
++    }
++    action next(self) -> State { self.inc() }
++    fn done(self) -> Bool { self.x == 3 }
++    fn le_one(self) -> Bool { self.x <= 1 }
++    fn no_jump_to_two(self, after: State) -> Bool { after.x != 2 }
++    fn cap_two(self) -> Bool { self.x <= 2 }
++}
++model terminating {
++    init = State::init;
++    next = State::next;
++    deadlock = false;
++}
++model deadlocking {
++    init = State::init;
++    next = State::next;
++    deadlock = true;
++}
++model with_terminal {
++    init = State::init;
++    next = State::next;
++    deadlock = true;
++    terminal = State::done;
++}
++model constrained {
++    init = State::init;
++    next = State::next;
++    constraints = [State::cap_two];
++    deadlock = true;
++}
++model broken_inv {
++    init = State::init;
++    next = State::next;
++    invariants = [State::le_one];
++    deadlock = false;
++}
++model broken_step {
++    init = State::init;
++    next = State::next;
++    step_properties = [State::no_jump_to_two];
++    deadlock = false;
++}
++"#;
++
++    // depth = 0 emits just the initial state.
++    let term = load(spec, "terminating");
++    let d0 = simulate(&term, &Options { seed: 1, traces: 3, depth: 0, weights: Vec::new() });
++    assert_eq!(d0.outcome, Outcome::Ok);
++    assert!(d0.traces.iter().all(|t| t.steps.len() == 1));
++
++    // Terminating model ends cleanly at x = 3 (4 states) even when depth = 10.
++    let ended = simulate(&term, &Options { seed: 1, traces: 3, depth: 10, weights: Vec::new() });
++    assert_eq!(ended.outcome, Outcome::Ok);
++    assert!(ended.traces.iter().all(|t| t.steps.len() == 4));
++    assert_eq!(ended.traces[0].steps[3].fields, vec![Value::Int(3)]);
++
++    // Deadlocking model reports Deadlock at x = 3.
++    let dead = load(spec, "deadlocking");
++    let dead_r = simulate(&dead, &Options { seed: 1, traces: 2, depth: 10, weights: Vec::new() });
++    assert!(matches!(dead_r.outcome, Outcome::Deadlock { ref trace } if trace.len() == 4));
++
++    // Terminal predicate prevents Deadlock.
++    let with_term = load(spec, "with_terminal");
++    let ok_term =
++        simulate(&with_term, &Options { seed: 1, traces: 2, depth: 10, weights: Vec::new() });
++    assert_eq!(ok_term.outcome, Outcome::Ok);
++    assert_eq!(ok_term.traces[0].steps.len(), 4);
++
++    // State constraint stops cleanly at x = 2 without false deadlock.
++    let con = load(spec, "constrained");
++    let con_r = simulate(&con, &Options { seed: 1, traces: 2, depth: 10, weights: Vec::new() });
++    assert_eq!(con_r.outcome, Outcome::Ok);
++    assert_eq!(con_r.traces[0].steps.len(), 3);
++
++    // Invariant violation stops and reports the violating trace.
++    let inv = load(spec, "broken_inv");
++    let inv_r = simulate(&inv, &Options { seed: 1, traces: 2, depth: 10, weights: Vec::new() });
++    assert!(
++        matches!(inv_r.outcome, Outcome::InvariantViolated { ref name, ref trace } if name == "State::le_one" && trace.len() == 3),
++        "{inv_r:?}"
++    );
++
++    // Step property violation stops and reports the violating trace.
++    let step_p = load(spec, "broken_step");
++    let step_r = simulate(&step_p, &Options { seed: 1, traces: 2, depth: 10, weights: Vec::new() });
++    assert!(
++        matches!(step_r.outcome, Outcome::PropertyViolated { ref name, ref trace } if name == "State::no_jump_to_two" && trace.len() == 3),
++        "{step_r:?}"
++    );
++}
+diff --git a/crates/spock_report/src/json.rs b/crates/spock_report/src/json.rs
+index 53c9938..b9eb303 100644
+--- a/crates/spock_report/src/json.rs
++++ b/crates/spock_report/src/json.rs
+@@ -8,5 +8,5 @@ use std::collections::BTreeSet;
+ use serde::{Serialize, Serializer, ser::SerializeMap as _};
+ use spock_engine::{
+-    Ending, Outcome, Report, State, Value,
++    Ending, Outcome, Report, State, Value, simulate,
+     trace::{self, Difference, Matched, Miss, Why},
+ };
+@@ -989,4 +989,95 @@ impl Serialize for WhyJson<'_> {
+ }
+ 
++#[derive(Serialize)]
++struct SimulatedTraceJson<'a> {
++    index: usize,
++    steps: Vec<Step<'a>>,
++}
++
++#[derive(Serialize)]
++struct SimulateJson<'a> {
++    version: u32,
++    spec: &'a str,
++    model: Option<&'a str>,
++    seed: u64,
++    requested_traces: usize,
++    depth: usize,
++    outcome: Kind<'a>,
++    generated: u64,
++    seconds: f64,
++    unchecked: &'a [String],
++    traces: Vec<SimulatedTraceJson<'a>>,
++    #[serde(skip_serializing_if = "Vec::is_empty")]
++    trace: Vec<Step<'a>>,
++}
++
++/// The report of `spock generate --simulate --json`.
++pub fn simulate_report(
++    spec: &str,
++    program: &Program,
++    report: &simulate::Report,
++    location: Option<Location>,
++) -> String {
++    let outcome = match &report.outcome {
++        Outcome::Ok => Kind::Ok,
++        Outcome::AssumptionViolated { name } => Kind::Assumption { name },
++        Outcome::InvariantViolated { name, .. } => Kind::Invariant { name },
++        Outcome::PropertyViolated { name, .. } => Kind::StepProperty { name },
++        Outcome::TemporalViolated { name, .. } => Kind::Property { name },
++        Outcome::Deadlock { .. } => Kind::Deadlock,
++        Outcome::Error { message, .. } => Kind::Error { message, location },
++    };
++    let traces = report
++        .traces
++        .iter()
++        .map(|t| SimulatedTraceJson {
++            index: t.index,
++            steps: t.steps.iter().map(|state| Step { program, state }).collect(),
++        })
++        .collect();
++    let trace = report.outcome.trace().iter().map(|state| Step { program, state }).collect();
++    to_string(&SimulateJson {
++        version: 1,
++        spec,
++        model: Some(&program.model.name),
++        seed: report.seed,
++        requested_traces: report.requested_traces,
++        depth: report.depth,
++        outcome,
++        generated: report.generated,
++        seconds: report.elapsed.as_secs_f64(),
++        unchecked: &report.unchecked,
++        traces,
++        trace,
++    })
++}
++
++/// The report of `spock generate --simulate --json` when the spec or options failed before
++/// simulation ran.
++pub fn simulate_error(
++    spec: &str,
++    model: Option<&str>,
++    seed: u64,
++    requested_traces: usize,
++    depth: usize,
++    message: &str,
++    location: Option<Location>,
++) -> String {
++    to_string(&SimulateJson {
++        version: 1,
++        spec,
++        model,
++        seed,
++        requested_traces,
++        depth,
++        outcome: Kind::Error { message, location },
++        generated: 0,
++        seconds: 0.0,
++        unchecked: &[],
++        traces: Vec::new(),
++        trace: Vec::new(),
++    })
++}
++
+ /// `{"path": "pc[a]", "seen": .., "spec": ..}`: the path as a trace's key writes it, what the
+ /// line saw there (null when it saw only parts), and what the spec has (null when its map or
+diff --git a/crates/spock_report/src/lib.rs b/crates/spock_report/src/lib.rs
+index 315aab2..725122d 100644
+--- a/crates/spock_report/src/lib.rs
++++ b/crates/spock_report/src/lib.rs
+@@ -235,4 +235,75 @@ pub fn check(sources: &Sources, report: &Report) -> String {
+ }
+ 
++/// The report of seeded random-walk simulation, as `spock generate --simulate` prints it.
++pub fn simulate(sources: &Sources, report: &spock_engine::simulate::Report) -> String {
++    let program = sources.program;
++    let palette = style::Palette(sources.color);
++    let model = palette.paint(style::HEADING, &program.model.name);
++    let behavior = |what: &str, trace: &[spock_engine::State]| {
++        format!(
++            "{}\n{}",
++            palette.paint(style::HEADING, format!("{what}, {}:", states(trace.len()))),
++            show::trace_in_color(program, trace, sources.color)
++        )
++    };
++    let mut out = match &report.outcome {
++        Outcome::Ok => String::new(),
++        Outcome::AssumptionViolated { name } => {
++            sources.error(format!("assumption {name} is false"), sources.function(name))
++        }
++        Outcome::InvariantViolated { name, trace } => {
++            sources.error(format!("invariant {name} is violated"), sources.function(name))
++                + &behavior("a simulated behavior to a state that violates it", trace)
++        }
++        Outcome::PropertyViolated { name, trace } => {
++            sources.error(format!("step property {name} is violated"), sources.function(name))
++                + &behavior("a simulated behavior whose last step violates it", trace)
++        }
++        Outcome::TemporalViolated { name, trace, .. } => {
++            sources.error(format!("temporal property {name} is violated"), sources.function(name))
++                + &behavior("a simulated behavior that violates it", trace)
++        }
++        Outcome::Deadlock { trace } => {
++            sources.error("deadlock".to_owned(), None)
++                + &behavior("a simulated behavior to a state with no successor", trace)
++        }
++        Outcome::Error { message, span, trace } => {
++            let mut out = sources.error(message.clone(), *span);
++            if !trace.is_empty() {
++                out += &behavior("while simulating from the last state of", trace);
++            }
++            out
++        }
++    };
++    let count = report.traces.len();
++    let traces_word = if count == 1 {
++        "1 trace".to_owned()
++    } else {
++        format!("{} traces", show::count(count as u64))
++    };
++    let headline = match &report.outcome {
++        Outcome::Ok => format!("ok, simulated {traces_word}"),
++        Outcome::AssumptionViolated { name } => format!("assumption {name} is false"),
++        Outcome::InvariantViolated { name, .. } => format!("invariant {name} is violated"),
++        Outcome::PropertyViolated { name, .. } => format!("step property {name} is violated"),
++        Outcome::TemporalViolated { name, .. } => format!("temporal property {name} is violated"),
++        Outcome::Deadlock { .. } => "deadlock".to_owned(),
++        Outcome::Error { .. } => "simulation failed".to_owned(),
++    };
++    let stats = palette.paint(
++        style::MUTED,
++        format!(
++            "(seed {}, max {} steps, {} generated in {})",
++            report.seed,
++            report.depth,
++            show::count(report.generated),
++            show::seconds(report.elapsed)
++        ),
++    );
++    let salute = if report.outcome == Outcome::Ok { " 🖖" } else { "" };
++    out += &format!("{model}: {headline} {stats}{salute}\n");
++    out
++}
++
+ /// `1 state`, `5 states`.
+ fn states(n: usize) -> String {
+diff --git a/docs/rfds/RFD0016-test-generation.md b/docs/rfds/RFD0016-test-generation.md
+index ae6e385..9935bfb 100644
+--- a/docs/rfds/RFD0016-test-generation.md
++++ b/docs/rfds/RFD0016-test-generation.md
+@@ -19,6 +19,21 @@ This records the integration design, not v0.13.0 behavior. Version 0.14.0 includ
+ the action-witness library and command with action, guard and write opportunities:
+ list them without searching, then use `--search` or `--test ID` for budgeted search.
+-The broader design below remains a proposal; conditions, value partitions, case-file
+-management, shrinking, random walks and monitoring are outside the current slice.
++Seeded simulation extends the command with concrete random walks for replay.
++Conditions, value partitions, case-file management, shrinking and monitoring
++remain outside this slice.
++
++```sh
++spock generate specs/consensus.spock --model three_values --simulate --seed 7 --traces 1000 --depth 20 --json
++```
++
++Depth counts transitions after the initial state. Each walk samples enabled
++successors within the model's constraints. Repeat `--weight ACTION=N/D` to
++change the relative weight of each successor of that action (default 1).
++A walk can end early at a terminal state or a constraint boundary. A safety
++failure stops the batch and reports the failing prefix separately in `trace`.
++The version 1 JSON report contains `traces` with a zero-based `index` and
++`steps` suitable for `spock trace` as JSON lines. The same seed and options
++reproduce the steps on both CPU backends. Elapsed time varies.
++Successful sampling gives no exhaustive guarantee.
+ 
+ ## Motivation
+-- 
+2.43.0
+
